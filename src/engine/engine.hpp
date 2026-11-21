@@ -1,28 +1,53 @@
 #pragma once
 
 #include "engine/platform/window.hpp"
-#include "engine/render/renderer.hpp"
+#include "engine/scene/scene.hpp"
 
 #include <functional>
+#include <memory>
+
+union SDL_Event;
+struct ImDrawData;
 
 namespace diver {
 
 struct FrameInput {
-    float dragX{};
-    float dragY{};
+    float lookX{};
+    float lookY{};
+    float moveForward{};
+    float moveRight{};
+    float moveUp{};
+    float deltaSeconds{};
+    bool interactPressed{};
+    bool flashlightPressed{};
+    bool changeViewPressed{};
+};
+
+struct FrameStats {
+    std::size_t draws{};
+    std::size_t triangles{};
 };
 
 class Engine {
 public:
-    Engine();
+    explicit Engine(int width = 960, int height = 640, const char* title = "Diver");
+    ~Engine();
 
-    Renderer& renderer() { return renderer_; }
-    void run(const Camera& camera, std::span<const MeshDraw> draws,
-             const std::function<void(const FrameInput&)>& update);
+    Resources& resources() { return resources_; }
+    void upload(ModelResource model);
+    void run(Scene& scene, const std::function<void(Scene&, const FrameInput&)>& update = {},
+             const std::function<bool(const FrameStats&)>& onPresent = {},
+             const std::function<void(float fps, bool panelOpen, bool mouseCaptured)>& drawOverlay = {});
 
 private:
+    bool handleEvent(const SDL_Event& event, FrameInput& input);
+    void sampleMovement(FrameInput& input) const;
+    bool render(const Scene& scene, FrameStats& stats, ImDrawData* overlay);
+
+    struct RenderState;
     Window window_;
-    Renderer renderer_;
+    Resources resources_;
+    std::unique_ptr<RenderState> render_;
 };
 
 }

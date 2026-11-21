@@ -2,29 +2,24 @@
 
 #include "engine/platform/window.hpp"
 
+#include <SDL3/SDL.h>
+
 #include <algorithm>
 #include <limits>
 
 namespace diver::vulkan {
 namespace {
 
-VkSurfaceFormatKHR chooseFormat(const std::vector<VkSurfaceFormatKHR>& formats) {
-    if (formats.empty()) {
-        throw std::runtime_error("The Vulkan surface has no color formats");
+const char* formatName(VkFormat format) {
+    switch (format) {
+    case VK_FORMAT_B8G8R8A8_SRGB: return "B8G8R8A8_SRGB";
+    case VK_FORMAT_R8G8B8A8_SRGB: return "R8G8B8A8_SRGB";
+    case VK_FORMAT_B8G8R8A8_UNORM: return "B8G8R8A8_UNORM";
+    case VK_FORMAT_R8G8B8A8_UNORM: return "R8G8B8A8_UNORM";
+    case VK_FORMAT_D32_SFLOAT: return "D32_SFLOAT";
+    case VK_FORMAT_D16_UNORM: return "D16_UNORM";
+    default: return "unknown";
     }
-    if (formats.size() == 1 && formats.front().format == VK_FORMAT_UNDEFINED) {
-        return {VK_FORMAT_B8G8R8A8_SRGB, formats.front().colorSpace};
-    }
-    for (const VkFormat preferred : {VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB}) {
-        const auto format = std::ranges::find_if(formats, [preferred](const auto& candidate) {
-            return candidate.format == preferred &&
-                   candidate.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-        });
-        if (format != formats.end()) {
-            return *format;
-        }
-    }
-    return formats.front();
 }
 
 VkCompositeAlphaFlagBitsKHR chooseAlpha(VkCompositeAlphaFlagsKHR supported) {
@@ -62,13 +57,12 @@ Swapchain::Swapchain(const Context& context, const Window& window, VkSwapchainKH
         return;
     }
 
-    const auto formats = enumerate<VkSurfaceFormatKHR>(
-        [&context](auto* count, auto* data) {
-            return vkGetPhysicalDeviceSurfaceFormatsKHR(context.physicalDevice, context.surface,
-                                                         count, data);
-        }, "Enumerate surface formats");
-    const auto surfaceFormat = chooseFormat(formats);
-    format = surfaceFormat.format;
+    const auto surfaceFormat = chooseSurfaceFormat(context.physicalDevice, context.surface);
+    if (!surfaceFormat || !(capabilities.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+        throw std::runtime_error("Surface needs an SDR RGBA8 or BGRA8 sRGB/UNORM color attachment. "
+                                 "Check the display mode and Vulkan driver.");
+    }
+    format = surfaceFormat->format;
 
     uint32_t imageCount = capabilities.minImageCount + 1;
     if (capabilities.maxImageCount != 0) {
@@ -79,7 +73,7 @@ Swapchain::Swapchain(const Context& context, const Window& window, VkSwapchainKH
     createInfo.surface = context.surface;
     createInfo.minImageCount = imageCount;
     createInfo.imageFormat = format;
-    createInfo.imageColorSpace = surfaceFormat.colorSpace;
+    createInfo.imageColorSpace = surfaceFormat->colorSpace;
     createInfo.imageExtent = extent;
     createInfo.imageArrayLayers = 1;
     createInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
@@ -95,8 +89,12 @@ Swapchain::Swapchain(const Context& context, const Window& window, VkSwapchainKH
     createInfo.presentMode = VK_PRESENT_MODE_FIFO_KHR;
     createInfo.clipped = VK_TRUE;
     createInfo.oldSwapchain = previous;
-    check(context.vk.vkCreateSwapchainKHR(context.device, &createInfo, nullptr, &handle),
-          "Create swapchain");
+    const auto result = context.vk.vkCreateSwapchainKHR(context.device, &createInfo, nullptr, &handle);
+    if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+        return;
+    }
+    check(result, "Create swapchain");
+    context.name(VK_OBJECT_TYPE_SWAPCHAIN_KHR, handle, "Window swapchain");
 
     const auto handles = enumerate<VkImage>(
         [this](auto* count, auto* data) {
@@ -117,7 +115,15 @@ Swapchain::Swapchain(const Context& context, const Window& window, VkSwapchainKH
               "Create swapchain image view");
         check(context.vk.vkCreateSemaphore(context.device, &semaphoreInfo, nullptr,
                                             &image.readyToPresent), "Create present semaphore");
+        const std::string label = "Swapchain image " + std::to_string(index);
+        context.name(VK_OBJECT_TYPE_IMAGE, image.image, label.c_str());
+        context.name(VK_OBJECT_TYPE_IMAGE_VIEW, image.view, (label + " view").c_str());
+        context.name(VK_OBJECT_TYPE_SEMAPHORE, image.readyToPresent, (label + " present ready").c_str());
     }
+    const auto* display = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window.native()));
+    SDL_Log("Vulkan swapchain: %ux%u, %s (sRGB nonlinear), %s depth, FIFO, %u images, display %.2f Hz",
+            extent.width, extent.height, formatName(format), formatName(context.depthFormat),
+            static_cast<uint32_t>(images.size()), display ? display->refresh_rate : 0.0f);
 }
 
 Swapchain::~Swapchain() {

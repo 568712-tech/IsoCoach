@@ -47,7 +47,7 @@ option(DIVER_ENABLE_VALIDATION
 
 include(FetchContent)
 
-find_package(Vulkan REQUIRED COMPONENTS glslc)
+find_package(Vulkan 1.3 REQUIRED COMPONENTS glslc)
 
 # SDL3
 
@@ -94,6 +94,29 @@ target_include_directories(DiverVMA
         "${vma_SOURCE_DIR}/include"
 )
 
+# Dear ImGui
+
+FetchContent_Declare(
+    imgui
+    GIT_REPOSITORY https://github.com/ocornut/imgui.git
+    GIT_TAG v1.92.5
+    GIT_SHALLOW TRUE
+)
+
+FetchContent_MakeAvailable(imgui)
+
+add_library(DiverImGui STATIC
+    "${imgui_SOURCE_DIR}/imgui.cpp"
+    "${imgui_SOURCE_DIR}/imgui_draw.cpp"
+    "${imgui_SOURCE_DIR}/imgui_tables.cpp"
+    "${imgui_SOURCE_DIR}/imgui_widgets.cpp"
+    "${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp"
+    "${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp"
+)
+target_include_directories(DiverImGui SYSTEM PUBLIC "${imgui_SOURCE_DIR}")
+target_compile_definitions(DiverImGui PRIVATE IMGUI_IMPL_VULKAN_NO_PROTOTYPES)
+target_link_libraries(DiverImGui PRIVATE SDL3::SDL3 Vulkan::Headers)
+
 # --------------------------------------------------
 # Shaders
 # --------------------------------------------------
@@ -136,6 +159,8 @@ endfunction()
 # --------------------------------------------------
 
 add_library(DiverEngine STATIC
+    src/engine/assets/resources.cpp
+    src/engine/scene/scene.cpp
     src/engine/engine.cpp
     src/engine/engine.hpp
     src/engine/math/mat4.hpp
@@ -169,6 +194,7 @@ target_link_libraries(DiverEngine
     PRIVATE
         volk
         DiverVMA
+        DiverImGui
         Vulkan::Headers
         SDL3::SDL3
 )
@@ -195,11 +221,15 @@ diver_set_warnings(DiverEngine)
 
 add_executable(Diver
     src/main.cpp
+    src/samples/cube_demo.cpp
+    src/samples/light_controls.cpp
+    src/samples/pump_station.cpp
 )
 
 target_link_libraries(Diver
     PRIVATE
         DiverEngine
+        DiverImGui
         SDL3::SDL3
 )
 

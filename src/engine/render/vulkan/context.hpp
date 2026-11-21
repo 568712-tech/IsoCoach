@@ -3,8 +3,10 @@
 #include <volk.h>
 #include <vk_mem_alloc.h>
 
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace diver {
@@ -52,6 +54,8 @@ struct QueueFamilies {
     uint32_t present;
 };
 
+std::optional<VkSurfaceFormatKHR> chooseSurfaceFormat(VkPhysicalDevice device, VkSurfaceKHR surface);
+
 class Context {
 public:
     explicit Context(const Window& window);
@@ -60,9 +64,30 @@ public:
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;
 
+    template <class Handle>
+    void name(VkObjectType type, Handle handle, const char* label) const {
+        if (!debugUtils_) {
+            return;
+        }
+        auto object = info<VkDebugUtilsObjectNameInfoEXT>(
+            VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT);
+        object.objectType = type;
+        if constexpr (std::is_pointer_v<Handle>) {
+            object.objectHandle = reinterpret_cast<uintptr_t>(handle);
+        } else {
+            object.objectHandle = handle;
+        }
+        object.pObjectName = label;
+        vkSetDebugUtilsObjectNameEXT(device, &object);
+    }
+
+    void beginLabel(VkCommandBuffer commands, const char* label) const;
+    void endLabel(VkCommandBuffer commands) const;
+
     VkInstance instance{};
     VkSurfaceKHR surface{};
     VkPhysicalDevice physicalDevice{};
+    VkFormat depthFormat{};
     VkDevice device{};
     QueueFamilies families{};
     VkQueue graphicsQueue{};
@@ -72,6 +97,7 @@ public:
 
 private:
     Context() = default;
+    bool debugUtils_{};
     VkDebugUtilsMessengerEXT messenger_{};
 };
 

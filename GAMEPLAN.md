@@ -1,0 +1,394 @@
+# Diver Engine Development Game Plan
+
+## Purpose and target
+
+Diver is a C++20 real-time 3D engine foundation using SDL3 for windowing and input, Vulkan for rendering, volk for Vulkan entry points, and Vulkan Memory Allocator (VMA) for GPU memory. This plan takes the existing renderer prototype toward a practical engine for building rasterized 3D games with imported, non-primitive geometry and detailed, memory-conscious textures.
+
+The goal is not to implement every feature found in a commercial engine. The goal is a maintainable engine that can load a small game scene, render it predictably, support a useful asset workflow, and meet measured performance targets on explicitly chosen hardware.
+
+## Current project inventory
+
+The repository currently has a compact structure:
+
+- `src/main.cpp` handles command-line arguments and starts the sample in `src/samples/cube_demo.cpp`.
+- `src/engine/engine.*` owns resource upload, input sampling, scene update, and render submission.
+- `src/engine/assets/` defines CPU resources and their typed handles. `src/engine/scene/` defines scene components and transforms.
+- `src/engine/platform/window.*`: SDL3 window wrapper and drawable-size access.
+- `src/engine/math/mat4.hpp`: a small column-major matrix type, transform helpers, and Vulkan-style perspective projection.
+- `src/engine/render/renderer.hpp` defines the engine's renderer interface, GPU mesh handles, and draw packets.
+- `src/engine/render/vulkan/*`: Vulkan context/device setup, VMA-backed allocation, swapchain, pipeline, mesh upload, depth targets, and frame submission.
+- `src/shaders/vertex_color.*`: a vertex-color shader with optional directional diffuse lighting.
+- `CMakeLists.txt`, `CMakePresets.json`, and `cmake/CompileShaders.cmake`: CMake configuration, dependency declarations, presets, and shader compilation.
+- `assets/`: present, but currently empty.
+- Dependencies fetched at configure time include SDL3, volk, and VMA; Vulkan headers and glslc are found on the host.
+
+The current renderer supports triangle meshes, normals, depth testing, one directional light, and unlit or directionally lit vertex-color materials. The sample registers CPU resources, explicitly uploads its models, and submits model instances through a scene. Instances can share models, meshes, and materials.
+
+The major missing pieces are asset import, materials and texture sampling, scene/resource management, scalable draw submission, renderer diagnostics and profiling, and game runtime systems. No editor or content pipeline is present yet.
+
+## Guiding decisions
+
+### Keep game concepts independent of Vulkan
+
+Game code should describe scenes, transforms, models, materials, and cameras. Vulkan-specific buffers, image views, descriptors, command buffers, and pipelines should stay behind renderer and resource implementation boundaries. This makes it possible to revise GPU storage and rendering paths without rewriting game logic.
+
+### Build a vertical slice early
+
+Prioritize one small scene using a real imported model and real textures over implementing many disconnected systems. This proves the complete path from source asset to visible game result and exposes pipeline problems while they are still inexpensive to change.
+
+### Select a target before optimizing
+
+Write down the minimum supported GPU, operating systems, display resolution, frame-rate target, and memory budget. Those choices affect texture formats, descriptor strategies, synchronization, shader features, and how aggressively assets need to be reduced or streamed.
+
+### Measure before adding advanced techniques
+
+Record CPU and GPU frame times, draw counts, upload volumes, and memory use for representative content. Add instancing, indirect drawing, occlusion, streaming, or advanced lighting only when measurements show a real need.
+
+## Milestone 0: Define the first game target
+
+**Purpose:** Bound the engine's first useful scope.
+
+**Decisions to record:**
+
+- First target game type and representative scene contents.
+- Minimum GPU and CPU, operating system, resolution, and frame-rate goal.
+- Expected scene scale: visible objects, unique materials, lights, and texture memory.
+- Whether the first content is static only, or requires skeletal animation.
+- Whether assets are loaded only at startup or need runtime/level streaming.
+- Visual direction: realistic PBR, stylized, or another defined material model.
+
+**Deliverables:**
+
+- A short target hardware and scene specification.
+- A representative benchmark scene or clearly defined content list.
+- Performance budgets for frame time and GPU texture memory.
+
+**Completion criteria:** The team can evaluate each proposed feature against an actual game target rather than an abstract wish list.
+
+### Adopted first game target
+
+Diver's first game is a single-player, first-person exploration puzzle in a compact coastal pumping station. The player walks through the station, inspects machinery, and operates three controls to restore power and open the exit. The environment and props use static meshes. Switches and doors can change state or move as rigid objects. The complete level and its textures load at startup and remain resident until exit.
+
+| Target | Minimum or budget |
+| --- | --- |
+| Platform | Windows 11 x64, Vulkan 1.3 with dynamic rendering and synchronization2 |
+| CPU and GPU | Ryzen 5 3600 and GeForce GTX 1660 with 6 GiB VRAM |
+| System memory | 16 GiB |
+| Display | 1920 × 1080 drawable pixels at 60 Hz |
+| Release frame time | 60 FPS, with p95 frame interval ≤ 16.67 ms (allow 0.25 ms measurement tolerance at 60 Hz) |
+| CPU and GPU headroom | p95 CPU update and render submission ≤ 6 ms excluding deliberate presentation waits. p95 GPU rendering ≤ 12 ms |
+| Peak visible scene | ≤ 250 objects, ≤ 32 unique materials, one directional light and up to four local lights, with at most one shadow-casting light |
+| Resident textures | ≤ 512 MiB of GPU texture allocations including mip levels. Typical surfaces use 1K–2K textures, with a 4K allowance for major machinery |
+
+Use stylized industrial surfaces with metallic-roughness PBR, baked ambient detail and emissive status indicators. Use opaque materials for the first slice. Evaluate new features against the traversal and puzzle, the content list below, and the measured budgets on the minimum configuration.
+
+The benchmark content list comprises an exterior approach and service yard, a pump hall, a control room, an exit corridor, two pump assemblies, three control stations, and repeated pipes, railings, grates and cabinets. The pump hall sightline should exercise the peak visible-object and material budgets. The benchmark uses a fixed 90-second camera route from the yard through the hall and control room to the exit. Include a slow turn across the hall, a close pass over the machinery and a view with all local lights visible. In Release at 1080p, discard the first 10 seconds, then record p95 frame interval, CPU and GPU frame times, peak visible objects and materials, draw calls, and peak resident GPU texture bytes. These are acceptance targets for the future imported benchmark.
+
+## Milestone 1: Stabilize the existing foundation
+
+**Purpose:** Make the current Vulkan baseline trustworthy before major expansion.
+
+**Work:**
+
+1. Exercise startup, rendering, resize/minimize/restore, input focus, and clean shutdown.
+2. Keep Vulkan validation enabled in development and fix reported issues.
+3. Improve failure messages around missing device features, unsupported formats, shader compilation, and asset paths.
+4. Add Vulkan debug names and labels for major resources and frame passes.
+5. Record selected physical device, driver, enabled features, swapchain format, and relevant limits at startup.
+6. Define consistent ownership and destruction ordering for Vulkan resources.
+7. Add a small fixed reference scene and record its expected behavior and target frame-time range.
+8. Keep Debug and Release configure/build workflows reproducible with the existing CMake presets.
+
+**Completion criteria:**
+
+- The sample renders consistently through resize and restore.
+- Normal operation is free of validation errors.
+- Startup reports enough device information to diagnose capability problems.
+- The reference scene has a recorded baseline.
+
+### Build and run the baseline
+
+Use CMake 3.25 or later, a C++20 compiler, and a Vulkan SDK with Vulkan 1.3 or later headers, `glslc`, and the Khronos validation layer. Ninja presets use the compiler on the shell's PATH. First-time configuration fetches the dependency versions pinned in `CMakeLists.txt`.
+
+```powershell
+cmake --preset debug
+cmake --build --preset debug
+cmake --preset release
+cmake --build --preset release
+
+# Use the Visual Studio 2022 generator if preferred.
+cmake --preset vs2022
+cmake --build --preset vs-debug
+cmake --build --preset vs-release
+```
+
+The executables are `build/<debug|release>/bin/Diver.exe` with Ninja and `build/vs2022/bin/<Debug|Release>/Diver.exe` with Visual Studio. Debug requires validation by default. Install or register the SDK validation layer if Debug cannot find it. From PowerShell, set `$env:VK_LAYER_VALIDATE_SYNC = 'true'` before a Debug run to exercise synchronization validation. CMake invokes SDK `glslc` with the source path in the build log. The executable embeds the compiled shaders and the sample meshes are procedural, so the sample can start from any working directory.
+
+Launch without arguments for the interactive smoke test. Look for a color-faced cube lit by a directional light and a small yellow marker orbiting the cube. Resize the window, minimize it, and restore it. The view tracks the drawable aspect ratio and resumes on restore. Click to capture the mouse, look around, and use WASD or the arrow keys to move. Escape, focus loss, and minimize release capture. Returning to the window takes another click to capture. Close the window and check the Debug log for validation warnings or errors.
+
+Launch with `--reference` for the fixed 1920 × 1080 scene. It has a stationary camera, two overlapping color-faced cubes, and a fixed yellow directional-light marker. The nearer cube should occlude part of the farther one. The scene submits three draws and 32 triangles with zero texture bytes. Leave the window visible and at its initial size. The run discards 60 queued presentations, reports p50 and p95 for the next 360 frame intervals, and exits. FIFO pacing is part of the interval. At 60 Hz expect a median near 16.67 ms and a p95 at or under 16.92 ms. At other refresh rates compare against the display period shown in the log.
+
+### Vulkan resource ownership
+
+The engine owns the window and renderer, and it destroys the renderer before the window and SDL. The renderer waits for the device before teardown, then releases frame and upload synchronization objects, the command pool and its command buffers, mesh buffers, the pipeline and layout, depth targets, and the swapchain. Each frame slot uses its own acquire semaphore, completion fence, command buffer, and depth target. Each swapchain image has its own view and present-ready semaphore, which is reused after that image is acquired again. The swapchain owns those views and semaphores and releases them before its handle. Swapchain replacement waits for outstanding graphics and presentation work. Upload staging lives through the upload fence. The Vulkan context outlives its resources and destroys VMA, the device, the surface, the debug messenger, and the instance in that order.
+
+### Recorded verification
+
+Debug and Release configured and built with the Ninja and Visual Studio 2022 presets using local copies of the pinned dependencies. The Debug desktop smoke test confirmed rendered colors at 960 × 640 on startup and at 1228 × 724 after resize and restore. Click capture, Escape release, focus loss and regain, minimize and restore, and window-close shutdown passed with no validation warnings or errors.
+
+Reference runs used a Core Ultra 9 275HX, GeForce RTX 5060 Laptop GPU, NVIDIA driver 621.01, and a 240 Hz display. Both ran from outside the checkout with a 1920 × 1080 swapchain. Debug ran with synchronization validation enabled and reported no validation warnings or errors.
+
+| Preset | Queued-present interval p50 | Queued-present interval p95 |
+| --- | ---: | ---: |
+| Debug | 4.159 ms | 4.299 ms |
+| Release | 4.165 ms | 4.273 ms |
+
+These measurements establish the local baseline for the primitive reference scene. The Milestone 0 minimum hardware and imported pumping-station scene are the acceptance configuration for later performance work.
+
+## Milestone 2: Establish engine-facing resource and scene types
+
+**Purpose:** Stop requiring application code to construct raw geometry and manage renderer-specific details.
+
+**Work:**
+
+1. Define CPU-side resource descriptions for meshes, materials, textures, and models.
+2. Define scene concepts such as Transform, Camera, ModelInstance, and light components.
+3. Introduce a scene or render-world submission path that gathers visible renderables.
+4. Give resources stable handles and explicit lifetime rules. Decide whether handles use generations to detect stale references.
+5. Keep CPU descriptions separate from GPU allocations. Resource loading and GPU upload should be separate steps.
+6. Move the cube and camera controller out of `main.cpp` into a demo/sample area.
+7. Replace the callback's growing responsibility with clear input, update, and render phases while preserving a simple entry point.
+8. Establish coordinate, unit, winding, tangent, and color-space conventions.
+
+**Suggested organization as the code grows:**
+
+```text
+src/
+  engine/
+    core/       # IDs, logging, timing, configuration
+    math/       # vectors, matrices, transforms, bounds
+    platform/   # SDL window and input
+    render/     # renderer-facing resources and API
+      vulkan/   # Vulkan implementation details
+    assets/     # import, cache, resource lookup
+    scene/      # objects and components
+    runtime/    # game loop and game-facing systems
+  shaders/
+  samples/
+assets/
+  source/
+  cooked/
+```
+
+This is a target organization, not a requirement to move every file immediately. Refactor when a milestone needs a new boundary.
+
+**Completion criteria:** The demo can instantiate multiple reusable model resources in a scene without hand-authoring vertex arrays in the application entry point.
+
+### Scene and resource workflow
+
+Register mesh, material, texture, and model descriptions with `Resources::add`. A model contains one or more mesh and material pairs in a common local coordinate space. Descriptions are immutable, and handles and lookup references are stable for the life of their store. Handles are typed and validated against their owning store. Entries are append-only, so indices are never reused and generations are unnecessary. Resource registration, upload, and scene changes happen on the engine thread. CPU and GPU resources stay resident until engine shutdown.
+
+Call `Engine::upload(model)` after registering each model that will render. Upload is idempotent and shares GPU geometry across all models using the same CPU mesh. The current pipeline multiplies linear vertex RGB by a material RGB factor and supports unlit or directional shading. A base-color texture can be stored and referenced in the CPU descriptions. Models that require texture sampling produce a diagnostic at upload. GPU texture support is scheduled for Milestone 4.
+
+Populate a `Scene` with a camera, directional light, and model instances. `Engine::run` samples input, invokes the optional update callback, then gathers one draw per part of each instance marked visible. The optional presentation callback receives draw and triangle counts after a queued presentation. The reference sample uses the same cube model for two visible instances and includes a hidden instance to check visibility filtering. Frustum culling is scheduled for Milestone 5.
+
+### Coordinate and color conventions
+
+- Use a right-handed coordinate system with +X right, +Y up, and camera-local −Z forward. Use meters for distances and radians for angles. Matrices are column-major and act on column vectors.
+- Instance transforms apply scale, Z rotation, X rotation, Y rotation, then translation. Scales must be positive. The camera stores a world-to-view matrix, and the perspective projection maps depth to [0, 1] and flips Y for the Vulkan viewport.
+- Author outward-facing triangles counterclockwise when viewed from the front. Normals and tangent XYZ are local-space unit vectors, with the tangent orthogonal to the normal. Tangent W is +1 or −1 and reconstructs the bitangent as `cross(normal, tangent.xyz) * tangent.w`. A zero tangent denotes a missing tangent. A zero normal bypasses directional shading in the current pipeline.
+- Author vertex colors and material RGB factors in linear space. Store RGBA8 texels in row order from the upper left, with UV (0, 0) at the upper left. Encode color textures as sRGB and data textures as linear. Alpha is linear. The preferred sRGB swapchain encodes linear shader output for SDR presentation. The existing UNORM fallback writes the shader values directly.
+
+### Recorded verification
+
+Both passes built and verified the scene path. The first Debug run completed all 360 measured intervals with three draws, 32 triangles, and no validation messages. CPU checks exercised stable handles and references, cross-store rejection, malformed descriptions, and transform composition.
+
+The second pass built Debug and Release with Ninja and Visual Studio 2022 and ran the reference from outside the checkout in all four configurations. A separate Debug scene check exercised repeated upload, shared geometry across models, multiple parts, hidden instances, rejection before upload, and update ordering. The interactive Debug check verified rendered colors at startup, after resize, and after restore. Keyboard movement, mouse look, click capture, Escape release, focus changes, minimize, and window-close shutdown passed. Debug runs with synchronization validation reported no warnings or errors.
+
+The 1920 × 1080 Debug reference frame matched the Milestone 1 executable pixel for pixel. Sequential reference runs on the RTX 5060 Laptop GPU at 240 Hz measured p50 of 4.050–4.169 ms and p95 of 5.219–5.456 ms across the four builds. The Milestone 1 Debug executable measured 4.171 ms p50 and 5.497 ms p95 in the same run series. The Milestone 0 performance targets still require the specified minimum hardware and pumping-station scene.
+
+## Milestone 3: Import real non-primitive meshes
+
+**Purpose:** Make externally authored geometry a first-class part of the engine.
+
+**Initial format recommendation:** glTF 2.0 is a practical first format for static meshes, transforms, material assignments, and common texture references. Keep import behind an adapter so the engine resource format is not permanently tied to the source format.
+
+**Work:**
+
+1. Select an importer library and record its version, license, and supported glTF features.
+2. Support indexed triangle geometry, positions, normals, texture coordinates, tangents, node transforms, material slots, and scene hierarchy.
+3. Validate index ranges, missing attributes, degenerate geometry, invalid transforms, and unsupported primitives.
+4. Decide how to generate missing normals and tangents, and document those rules.
+5. Normalize coordinate handedness, up axis, winding, and unit scale at import time.
+6. Preserve source file and node names for diagnostics and later debugging.
+7. Start with static meshes. Add skinning and animation only if the target game needs them.
+8. Add an offline asset cooking command that reads source files and emits engine-ready data plus a manifest.
+9. Include import settings and source timestamps or content hashes in cache invalidation.
+10. Provide useful errors for missing files, malformed data, unsupported extensions, and missing textures.
+
+**Completion criteria:**
+
+- A sample scene authored in a DCC tool loads with correct geometry, hierarchy, transforms, UVs, normals, and material assignments.
+- Re-importing unchanged input produces stable output or a valid cache hit.
+- Invalid input produces actionable diagnostics, not a renderer crash.
+
+## Milestone 4: Build materials and a high-detail texture pipeline
+
+**Purpose:** Replace vertex color as the main surface appearance with authored, sampled materials while controlling memory and bandwidth.
+
+**Initial material model:** Metallic-roughness PBR, matching the common glTF material convention. Start with base color, normal, metallic-roughness, occlusion, and emissive inputs as needed. Keep a simple unlit or vertex-color option for debug and special content.
+
+**Texture requirements:**
+
+1. Add image loading and GPU image allocation with explicit format and color-space metadata.
+2. Separate color textures (sRGB) from data textures such as normals and roughness (linear).
+3. Add mipmaps and choose filters and sampler settings deliberately. Mipmaps reduce aliasing and texture bandwidth at distance.
+4. Decide whether mipmaps are generated offline or on the GPU. Offline generation provides repeatable content; GPU generation can help runtime-created images but depends on format/device capabilities.
+5. Compress textures into GPU-supported block-compressed formats during cooking. Select formats based on platform support and quality needs; provide a fallback where required.
+6. Preserve sufficient source detail, but set per-platform maximum dimensions and texture memory budgets.
+7. Add texture import settings for normal maps, alpha behavior, mip generation, compression quality, and maximum resolution.
+8. Pack compatible scalar material channels where appropriate, following the chosen asset convention.
+9. Add sampler reuse and descriptor/resource binding management rather than creating redundant sampler objects.
+10. Track texture dimensions, mip count, GPU format, and estimated resident memory in diagnostics.
+11. Validate UV presence and texture compatibility during asset cooking.
+12. Consider streaming higher-resolution mip levels only when the target game's scale and memory demands justify that complexity.
+
+**GPU memory estimate:** For an uncompressed 2D texture with a full mip chain, memory is approximately 4/3 of the top-level image size. Block compression can reduce this substantially, with quality and format trade-offs. Keep estimates format-specific in the engine rather than relying on a single rough multiplier.
+
+**Completion criteria:**
+
+- Imported models render with correct base color, normal, and metallic-roughness textures.
+- Mipmapped textures remain stable in motion and at distance.
+- Color and data textures use correct color spaces.
+- The asset build reports texture memory and rejects content exceeding configured limits.
+
+## Milestone 5: Scale scene submission and GPU resource binding
+
+**Purpose:** Grow beyond a few draw calls without sacrificing clarity or correctness.
+
+**Work:**
+
+1. Replace per-object-only push constants with per-frame scene buffers for camera and lighting data, and per-object data stored in an appropriate GPU-visible buffer.
+2. Define a material binding model and descriptor allocation strategy. Keep the first implementation portable and straightforward.
+3. Group or sort draws by pipeline, material, and mesh to reduce redundant state changes.
+4. Add view-frustum culling using mesh or model bounds.
+5. Add instancing for repeated geometry when a representative scene benefits.
+6. Profile CPU submission, descriptor updates, and GPU work separately.
+7. Based on measured limits and device requirements, consider indirect drawing, GPU-driven culling, bindless descriptors, or descriptor indexing.
+8. Add level of detail for meshes when content scale requires it. Ensure import/cooking can generate or consume LODs.
+9. Revisit upload paths for large assets. Stage data efficiently and avoid unnecessary device-wide waits.
+10. Establish resource destruction and deferred GPU release rules so assets can be unloaded safely while frames are in flight.
+
+**Completion criteria:**
+
+- A benchmark scene with many distinct and repeated objects meets the target CPU/GPU frame budgets.
+- Culling and batching are measurable and correct.
+- Resource creation and destruction do not stall or invalidate in-flight work unexpectedly.
+
+## Milestone 6: Upgrade lighting and image quality
+
+**Purpose:** Build visual features on the stable material pipeline.
+
+**Recommended sequence:**
+
+1. Add a consistent linear-light rendering and output color-space path.
+2. Implement metallic-roughness shading and a tone-mapping/output transform.
+3. Support multiple lights with a defined limit and a clear CPU/GPU data layout.
+4. Add shadow mapping for the light types needed by the first game.
+5. Add image-based lighting if the target art direction benefits from it.
+6. Evaluate ambient occlusion, anti-aliasing, and post-processing against the performance budget.
+7. Add transparency deliberately, including sorting or another selected strategy.
+8. Keep debug views for normals, roughness, depth, overdraw, and material assignments.
+
+Do not attempt to add every modern rendering technique at once. Each pass adds resource transitions, memory, shader variants, and debugging work.
+
+**Completion criteria:** Materials and lighting are visually coherent across test assets, output is stable at the target resolution, and each added pass has a measured cost.
+
+## Milestone 7: Complete the minimum game runtime
+
+**Purpose:** Support an actual playable prototype rather than a renderer-only sample.
+
+Add systems in response to the chosen game:
+
+- Input actions and bindings rather than hard-coded controls.
+- Scene loading, entity lifetime, and transform hierarchy.
+- Camera controller and gameplay update separation.
+- Collision and physics, starting with the smallest required solution.
+- Audio playback and basic asset lifecycle.
+- Configuration, save data, and logging.
+- Animation only if required by the first game's content.
+- UI and debug overlay only as needed to operate and inspect the game.
+
+Avoid implementing a general scripting language, editor, or plugin framework before a concrete workflow requires it.
+
+**Completion criteria:** A small game loop can load a scene, accept player input, update gameplay, render, and shut down cleanly.
+
+## Milestone 8: Make content iteration and performance routine
+
+**Purpose:** Keep content quality and performance from regressing as features grow.
+
+**Work:**
+
+1. Maintain a representative benchmark scene and a visually focused material test scene.
+2. Record CPU frame time, GPU frame time, draw count, visible count, upload bandwidth, and texture memory.
+3. Add asset validation to the normal content build.
+4. Create repeatable Debug and Release build instructions.
+5. Add a debug overlay or log report for device, frame timing, draw counts, and resource usage.
+6. Track startup and scene-load time.
+7. Set regression thresholds for the target hardware and representative assets.
+8. Reassess budgets when the target game or minimum hardware changes.
+
+**Completion criteria:** A change in rendering quality, content size, or performance is visible in repeatable measurements.
+
+## Suggested first vertical slice
+
+Build one small environment containing:
+
+- One imported static model with multiple material slots.
+- Several high-detail textures at different resolutions.
+- A normal map and metallic-roughness map.
+- A camera that can move through the scene.
+- One directional light and one shadowed light if feasible.
+- A few repeated props to exercise instancing or batching.
+- A benchmark report for frame time, visible objects, draw count, and texture memory.
+
+This slice exercises the important pipeline end to end: source asset, import/cooking, GPU upload, material binding, scene submission, rasterization, and profiling.
+
+## Risks and mitigations
+
+| Risk | Mitigation |
+| --- | --- |
+| Vulkan implementation details leak into gameplay code | Keep public scene/resource APIs backend-independent and test them through samples. |
+| Import format dictates the engine's internal model forever | Convert imported content into an engine-owned cooked representation. |
+| Texture quality consumes too much memory | Set per-platform limits, use mipmaps and compression, and report residency. |
+| Advanced rendering features arrive before a useful game exists | Require a target scene, measurable benefit, and budget for each feature. |
+| Renderer complexity grows faster than debugging ability | Add validation, labels, debug visualizations, and representative scenes continuously. |
+| Handles outlive the resources they refer to | Define ownership, unload behavior, and stale-handle detection early. |
+| Feature work is difficult to evaluate | Keep a small playable vertical slice and benchmark scenes current. |
+
+## Recommended implementation sequence
+
+1. Define the target game, minimum hardware, and budgets.
+2. Stabilize the Vulkan baseline and establish a reference scene.
+3. Create resource and scene abstractions; move demo content out of `main.cpp`.
+4. Import and cook static glTF assets.
+5. Implement material descriptors and the first PBR texture path.
+6. Add mipmaps, compression, memory accounting, and asset validation.
+7. Add culling and batching, then optimize against benchmark results.
+8. Expand lighting and shadows based on the first game's visual needs.
+9. Add runtime systems required for a playable prototype.
+10. Iterate on tooling and performance as real content exposes needs.
+
+## First concrete tasks
+
+1. Write down the target scene and minimum supported GPU.
+2. Add a static glTF model to `assets/source/` with a clear license.
+3. Choose and integrate an importer behind a small adapter.
+4. Design the engine-owned mesh and material resource descriptions.
+5. Load the model and render it with vertex colors or a flat material before introducing textures.
+6. Add texture sampling and one base-color texture.
+7. Add mip generation and normal/metallic-roughness maps.
+8. Record GPU memory and frame-time measurements.
+9. Add compression and validation to the asset cooker.
+10. Decide the next optimization from the benchmark, not speculation.
+

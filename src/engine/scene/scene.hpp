@@ -1,0 +1,66 @@
+#pragma once
+
+#include "engine/assets/resources.hpp"
+#include "engine/math/mat4.hpp"
+
+#include <array>
+#include <cstddef>
+#include <vector>
+
+namespace diver {
+
+struct Transform {
+    std::array<float, 3> position{};
+    std::array<float, 3> rotation{};
+    std::array<float, 3> scale{1, 1, 1};
+
+    Mat4 matrix() const;
+};
+
+struct Camera {
+    Mat4 view = Mat4::identity(); // Rigid world-to-view transform.
+    float verticalFov = 0.8726646f; // 50 degrees, in radians.
+    float nearPlane = 0.1f;
+    float farPlane = 100.0f;
+};
+
+struct ModelInstance {
+    ModelResource model;
+    Transform transform{};
+    bool visible = true;
+    std::array<float, 3> tint{1, 1, 1};
+};
+
+struct DirectionalLight {
+    float towardLight[3]{0.4f, 0.8f, 0.6f}; // World space.
+    float intensity = 0.8f;
+    float ambient = 0.2f;
+    std::array<float, 3> color{1, 1, 1};
+};
+
+inline constexpr std::size_t maxLocalLights = 5;
+
+struct LocalLight {
+    std::array<float, 3> position{};
+    std::array<float, 3> color{1, 1, 1};
+    float intensity = 0.0f;
+    float range = 1.0f;
+    std::array<float, 3> direction{}; // World-space direction of a spotlight's beam.
+    float innerConeCos = 1.0f;
+    float outerConeCos = -1.0f; // -1 selects an omnidirectional point light.
+};
+
+struct Atmosphere {
+    std::array<float, 3> color{0.012f, 0.018f, 0.032f};
+    float density = 0.0f;
+};
+
+struct Scene {
+    Camera camera;
+    DirectionalLight light;
+    std::vector<ModelInstance> instances;
+    std::array<LocalLight, maxLocalLights> localLights{};
+    Atmosphere atmosphere{};
+};
+
+}

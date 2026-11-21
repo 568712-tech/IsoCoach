@@ -40,6 +40,7 @@ function(diver_compile_shaders OUTPUT_VAR SHADER_DIR)
                 "${OUTPUT_DIR}"
 
             COMMAND Vulkan::glslc
+                --target-env=vulkan1.3
                 $<$<CONFIG:Debug>:-g>
                 $<$<CONFIG:Release>:-O>
                 $<$<CONFIG:RelWithDebInfo>:-O>
@@ -57,7 +58,7 @@ function(diver_compile_shaders OUTPUT_VAR SHADER_DIR)
 
             DEPFILE "${SHADER_DEPFILE}"
 
-            COMMENT "Compiling shader: ${SHADER_REL}"
+            COMMENT "Compiling Vulkan shader: ${SHADER} (Vulkan SDK glslc)"
 
             VERBATIM
             COMMAND_EXPAND_LISTS

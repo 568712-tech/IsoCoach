@@ -17,6 +17,7 @@ Window::Window(const char* title, int width, int height) {
                                    SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!window_) {
         const std::string error = SDL_GetError();
+
         SDL_Quit();
         throw std::runtime_error("SDL_CreateWindow failed: " + error);
     }

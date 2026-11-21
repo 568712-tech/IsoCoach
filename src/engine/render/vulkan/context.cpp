@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <optional>
 
 namespace diver::vulkan {
 namespace {
@@ -72,26 +71,65 @@ std::optional<QueueFamilies> findQueues(VkPhysicalDevice device, VkSurfaceKHR su
     return std::nullopt;
 }
 
-bool supportsRendering(VkPhysicalDevice device, VkSurfaceKHR surface) {
+const char* renderingRequirement(VkPhysicalDevice device, VkSurfaceKHR surface) {
     auto features13 = info<VkPhysicalDeviceVulkan13Features>(
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
     auto features = info<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
     features.pNext = &features13;
     vkGetPhysicalDeviceFeatures2(device, &features);
-    if (!features13.dynamicRendering || !features13.synchronization2 ||
-        !hasExtension(deviceExtensions(device), VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
-        return false;
+    if (!features13.dynamicRendering) {
+        return "missing dynamicRendering";
+    }
+    if (!features13.synchronization2) {
+        return "missing synchronization2";
+    }
+    if (!hasExtension(deviceExtensions(device), VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
+        return "missing VK_KHR_swapchain";
     }
 
     VkSurfaceCapabilitiesKHR capabilities{};
     check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device, surface, &capabilities),
           "Query surface capabilities");
-    uint32_t formatCount = 0;
-    check(vkGetPhysicalDeviceSurfaceFormatsKHR(device, surface, &formatCount, nullptr),
-          "Count surface formats");
-    return formatCount > 0 && (capabilities.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    if (!(capabilities.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+        !chooseSurfaceFormat(device, surface)) {
+        return "surface has no SDR RGBA8 or BGRA8 sRGB/UNORM color attachment";
+    }
+    return nullptr;
 }
 
+VkFormat chooseDepthFormat(VkPhysicalDevice device) {
+    for (const VkFormat format : {VK_FORMAT_D32_SFLOAT, VK_FORMAT_D16_UNORM}) {
+        VkFormatProperties properties{};
+        vkGetPhysicalDeviceFormatProperties(device, format, &properties);
+        if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+            return format;
+        }
+    }
+    return VK_FORMAT_UNDEFINED;
+}
+
+}
+
+std::optional<VkSurfaceFormatKHR> chooseSurfaceFormat(VkPhysicalDevice device, VkSurfaceKHR surface) {
+    const auto formats = enumerate<VkSurfaceFormatKHR>(
+        [device, surface](auto* count, auto* data) {
+            return vkGetPhysicalDeviceSurfaceFormatsKHR(device, surface, count, data);
+        }, "Enumerate surface formats");
+    for (const VkFormat preferred : {VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB,
+                                     VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM}) {
+        const auto match = std::ranges::find_if(formats, [preferred](const auto& candidate) {
+            return (candidate.format == preferred || candidate.format == VK_FORMAT_UNDEFINED) &&
+                   candidate.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+        });
+        if (match != formats.end()) {
+            VkFormatProperties properties{};
+            vkGetPhysicalDeviceFormatProperties(device, preferred, &properties);
+            if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) {
+                return VkSurfaceFormatKHR{preferred, match->colorSpace};
+            }
+        }
+    }
+    return std::nullopt;
 }
 
 Context::Context(const Window& window) : Context() {
@@ -102,7 +140,7 @@ Context::Context(const Window& window) : Context() {
     }
     volkInitializeCustom(getProcAddress);
     if (volkGetInstanceVersion() < apiVersion) {
-        throw std::runtime_error("Diver requires a Vulkan 1.3 loader");
+        throw std::runtime_error("Diver requires a Vulkan 1.3 loader. Update the Vulkan-capable graphics driver.");
     }
 
     Uint32 extensionCount = 0;
@@ -125,28 +163,26 @@ Context::Context(const Window& window) : Context() {
     });
     auto debugInfo = info<VkDebugUtilsMessengerCreateInfoEXT>(
         VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT);
-    bool enableDebugMessenger = false;
-    if (enableValidation) {
-        instanceInfo.enabledLayerCount = 1;
-        instanceInfo.ppEnabledLayerNames = &validationLayer;
-        const auto availableExtensions = enumerate<VkExtensionProperties>(
-            [](auto* count, auto* data) {
-                return vkEnumerateInstanceExtensionProperties(nullptr, count, data);
-            }, "Enumerate instance extensions");
-        enableDebugMessenger = hasExtension(availableExtensions, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
-        if (enableDebugMessenger) {
-            extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
-            debugInfo.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
-                                        VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
-            debugInfo.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
-                                    VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
-                                    VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
-            debugInfo.pfnUserCallback = logValidation;
-            instanceInfo.pNext = &debugInfo;
-        }
-    } else {
-        SDL_LogWarn(SDL_LOG_CATEGORY_RENDER, "Vulkan validation layer is unavailable");
+    if (!enableValidation) {
+        throw std::runtime_error("Debug requires VK_LAYER_KHRONOS_validation. Install the Vulkan SDK validation layers.");
     }
+    instanceInfo.enabledLayerCount = 1;
+    instanceInfo.ppEnabledLayerNames = &validationLayer;
+    const auto availableExtensions = enumerate<VkExtensionProperties>(
+        [](auto* count, auto* data) {
+            return vkEnumerateInstanceExtensionProperties(nullptr, count, data);
+        }, "Enumerate instance extensions");
+    if (!hasExtension(availableExtensions, VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
+        throw std::runtime_error("Debug requires VK_EXT_debug_utils. Update the Vulkan loader and SDK.");
+    }
+    extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    debugInfo.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
+                                VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+    debugInfo.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+                            VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+                            VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+    debugInfo.pfnUserCallback = logValidation;
+    instanceInfo.pNext = &debugInfo;
 #endif
 
     instanceInfo.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
@@ -155,11 +191,11 @@ Context::Context(const Window& window) : Context() {
     volkLoadInstanceOnly(instance);
 
 #if DIVER_ENABLE_VALIDATION
-    if (enableDebugMessenger) {
-        check(vkCreateDebugUtilsMessengerEXT(instance, &debugInfo, nullptr, &messenger_),
-              "Create Vulkan debug messenger");
-    }
+    check(vkCreateDebugUtilsMessengerEXT(instance, &debugInfo, nullptr, &messenger_),
+          "Create Vulkan debug messenger");
+    debugUtils_ = true;
 #endif
+    SDL_Log("Vulkan validation: %s", debugUtils_ ? "enabled" : "disabled");
 
     if (!SDL_Vulkan_CreateSurface(window.native(), instance, nullptr, &surface)) {
         throw std::runtime_error(std::string("SDL Vulkan surface failed: ") + SDL_GetError());
@@ -173,11 +209,21 @@ Context::Context(const Window& window) : Context() {
     for (VkPhysicalDevice candidate : devices) {
         VkPhysicalDeviceProperties properties{};
         vkGetPhysicalDeviceProperties(candidate, &properties);
-        if (properties.apiVersion < apiVersion || !supportsRendering(candidate, surface)) {
+        const char* requirement = properties.apiVersion < apiVersion
+            ? "device API below Vulkan 1.3" : renderingRequirement(candidate, surface);
+        if (requirement) {
+            SDL_Log("Skipping Vulkan device %s: %s", properties.deviceName, requirement);
             continue;
         }
         const auto queues = findQueues(candidate, surface);
         if (!queues) {
+            SDL_Log("Skipping Vulkan device %s: no graphics/presentation queues", properties.deviceName);
+            continue;
+        }
+        const auto candidateDepth = chooseDepthFormat(candidate);
+        if (candidateDepth == VK_FORMAT_UNDEFINED) {
+            SDL_Log("Skipping Vulkan device %s: no D32_SFLOAT or D16_UNORM depth attachment",
+                    properties.deviceName);
             continue;
         }
         const int score = (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 : 0) +
@@ -185,12 +231,14 @@ Context::Context(const Window& window) : Context() {
         if (score > bestScore) {
             bestScore = score;
             physicalDevice = candidate;
+            depthFormat = candidateDepth;
             families = *queues;
             chosenProperties = properties;
         }
     }
     if (!physicalDevice) {
-        throw std::runtime_error("No Vulkan 1.3 device supports graphics and presentation for this window");
+        throw std::runtime_error("No compatible Vulkan device; see device rejection reasons above. "
+                                 "Check the graphics driver and Vulkan 1.3 support.");
     }
 
     const float priority = 1.0f;
@@ -218,6 +266,11 @@ Context::Context(const Window& window) : Context() {
     volkLoadDeviceTable(&vk, device);
     vk.vkGetDeviceQueue(device, families.graphics, 0, &graphicsQueue);
     vk.vkGetDeviceQueue(device, families.present, 0, &presentQueue);
+    name(VK_OBJECT_TYPE_QUEUE, graphicsQueue, graphicsQueue == presentQueue
+        ? "Graphics and present queue" : "Graphics queue");
+    if (graphicsQueue != presentQueue) {
+        name(VK_OBJECT_TYPE_QUEUE, presentQueue, "Present queue");
+    }
 
     VmaAllocatorCreateInfo allocatorInfo{};
     allocatorInfo.instance = instance;
@@ -229,7 +282,36 @@ Context::Context(const Window& window) : Context() {
     allocatorInfo.pVulkanFunctions = &functions;
     check(vmaCreateAllocator(&allocatorInfo, &allocator), "Create Vulkan allocator");
 
-    SDL_Log("Vulkan device: %s", chosenProperties.deviceName);
+    auto driver = info<VkPhysicalDeviceDriverProperties>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES);
+    auto properties = info<VkPhysicalDeviceProperties2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
+    properties.pNext = &driver;
+    vkGetPhysicalDeviceProperties2(physicalDevice, &properties);
+    const uint32_t version = chosenProperties.apiVersion;
+    SDL_Log("Vulkan device: %s (vendor 0x%04x, device 0x%04x), API %u.%u.%u",
+            chosenProperties.deviceName, chosenProperties.vendorID, chosenProperties.deviceID,
+            VK_API_VERSION_MAJOR(version), VK_API_VERSION_MINOR(version), VK_API_VERSION_PATCH(version));
+    SDL_Log("Vulkan driver: %s (%s), raw version 0x%x",
+            driver.driverName, driver.driverInfo, chosenProperties.driverVersion);
+    SDL_Log("Vulkan enabled: dynamicRendering, synchronization2, VK_KHR_swapchain; "
+            "queue families graphics=%u present=%u", families.graphics, families.present);
+    const auto& limits = chosenProperties.limits;
+    SDL_Log("Vulkan limits: maxPushConstantsSize=%u bytes, maxImageDimension2D=%u, "
+            "maxColorAttachments=%u, timestampPeriod=%.3f ns", limits.maxPushConstantsSize,
+            limits.maxImageDimension2D, limits.maxColorAttachments, limits.timestampPeriod);
+}
+
+void Context::beginLabel(VkCommandBuffer commands, const char* label) const {
+    if (debugUtils_) {
+        auto region = info<VkDebugUtilsLabelEXT>(VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT);
+        region.pLabelName = label;
+        vkCmdBeginDebugUtilsLabelEXT(commands, &region);
+    }
+}
+
+void Context::endLabel(VkCommandBuffer commands) const {
+    if (debugUtils_) {
+        vkCmdEndDebugUtilsLabelEXT(commands);
+    }
 }
 
 Context::~Context() {
