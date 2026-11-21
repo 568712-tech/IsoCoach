@@ -1,0 +1,35 @@
+
+# Build output
+/build/
+/out/
+
+# CMake
+CMakeUserPresets.json
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+
+# IDE
+.vs/
+.vscode/
+.idea/
+
+# Visual Studio
+*.suo
+*.user
+*.VC.db
+*.VC.opendb
+
+# Binaries
+*.exe
+*.dll
+*.so
+*.dylib
+*.obj
+*.o
+*.pdb
+
+# Generated shaders
+*.spv
+*.spv.inc

@@ -1,0 +1,145 @@
+#include "engine/render/vulkan/pipeline.hpp"
+
+#include "engine/render/renderer.hpp"
+
+#include <span>
+
+namespace diver::vulkan {
+namespace {
+
+constexpr uint32_t vertexCode[] = {
+#include "vertex_color.vert.spv.inc"
+};
+constexpr uint32_t fragmentCode[] = {
+#include "vertex_color.frag.spv.inc"
+};
+
+class ShaderModule {
+public:
+    ShaderModule(const Context& context, std::span<const uint32_t> code) : context_(context) {
+        auto createInfo = info<VkShaderModuleCreateInfo>(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
+        createInfo.codeSize = code.size_bytes();
+        createInfo.pCode = code.data();
+        check(context_.vk.vkCreateShaderModule(context_.device, &createInfo, nullptr, &handle_),
+              "Create shader module");
+    }
+
+    ~ShaderModule() {
+        context_.vk.vkDestroyShaderModule(context_.device, handle_, nullptr);
+    }
+
+    ShaderModule(const ShaderModule&) = delete;
+    ShaderModule& operator=(const ShaderModule&) = delete;
+
+    VkPipelineShaderStageCreateInfo stage(VkShaderStageFlagBits shaderStage) const {
+        auto stageInfo = info<VkPipelineShaderStageCreateInfo>(
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
+        stageInfo.stage = shaderStage;
+        stageInfo.module = handle_;
+        stageInfo.pName = "main";
+        return stageInfo;
+    }
+
+private:
+    const Context& context_;
+    VkShaderModule handle_{};
+};
+
+}
+
+ColorPipeline::ColorPipeline(const Context& context, VkFormat colorFormat, VkFormat depthFormat)
+    : ColorPipeline(context) {
+    const ShaderModule vertex(context, vertexCode);
+    const ShaderModule fragment(context, fragmentCode);
+    const VkPipelineShaderStageCreateInfo stages[] = {
+        vertex.stage(VK_SHADER_STAGE_VERTEX_BIT),
+        fragment.stage(VK_SHADER_STAGE_FRAGMENT_BIT),
+    };
+
+    const VkVertexInputBindingDescription binding{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
+    const VkVertexInputAttributeDescription attributes[] = {
+        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, position)},
+        {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, color)},
+    };
+    auto vertexInput = info<VkPipelineVertexInputStateCreateInfo>(
+        VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
+    vertexInput.vertexBindingDescriptionCount = 1;
+    vertexInput.pVertexBindingDescriptions = &binding;
+    vertexInput.vertexAttributeDescriptionCount = 2;
+    vertexInput.pVertexAttributeDescriptions = attributes;
+
+    auto assembly = info<VkPipelineInputAssemblyStateCreateInfo>(
+        VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO);
+    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+    auto viewport = info<VkPipelineViewportStateCreateInfo>(
+        VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO);
+    viewport.viewportCount = 1;
+    viewport.scissorCount = 1;
+
+    auto raster = info<VkPipelineRasterizationStateCreateInfo>(
+        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO);
+    raster.polygonMode = VK_POLYGON_MODE_FILL;
+    raster.cullMode = VK_CULL_MODE_BACK_BIT;
+    raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    raster.lineWidth = 1.0f;
+
+    auto samples = info<VkPipelineMultisampleStateCreateInfo>(
+        VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
+    samples.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    auto depth = info<VkPipelineDepthStencilStateCreateInfo>(
+        VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO);
+    depth.depthTestEnable = VK_TRUE;
+    depth.depthWriteEnable = VK_TRUE;
+    depth.depthCompareOp = VK_COMPARE_OP_LESS;
+
+    VkPipelineColorBlendAttachmentState attachment{};
+    attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    auto blend = info<VkPipelineColorBlendStateCreateInfo>(
+        VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO);
+    blend.attachmentCount = 1;
+    blend.pAttachments = &attachment;
+
+    const VkDynamicState states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    auto dynamic = info<VkPipelineDynamicStateCreateInfo>(
+        VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO);
+    dynamic.dynamicStateCount = 2;
+    dynamic.pDynamicStates = states;
+
+    const VkPushConstantRange transform{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Mat4)};
+    auto layoutInfo = info<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
+    layoutInfo.pushConstantRangeCount = 1;
+    layoutInfo.pPushConstantRanges = &transform;
+    check(context.vk.vkCreatePipelineLayout(context.device, &layoutInfo, nullptr, &layout_),
+          "Create graphics pipeline layout");
+
+    auto rendering = info<VkPipelineRenderingCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO);
+    rendering.colorAttachmentCount = 1;
+    rendering.pColorAttachmentFormats = &colorFormat;
+    rendering.depthAttachmentFormat = depthFormat;
+
+    auto createInfo = info<VkGraphicsPipelineCreateInfo>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
+    createInfo.pNext = &rendering;
+    createInfo.stageCount = 2;
+    createInfo.pStages = stages;
+    createInfo.pVertexInputState = &vertexInput;
+    createInfo.pInputAssemblyState = &assembly;
+    createInfo.pViewportState = &viewport;
+    createInfo.pRasterizationState = &raster;
+    createInfo.pMultisampleState = &samples;
+    createInfo.pDepthStencilState = &depth;
+    createInfo.pColorBlendState = &blend;
+    createInfo.pDynamicState = &dynamic;
+    createInfo.layout = layout_;
+    check(context.vk.vkCreateGraphicsPipelines(context.device, VK_NULL_HANDLE, 1, &createInfo,
+                                               nullptr, &handle), "Create graphics pipeline");
+}
+
+ColorPipeline::~ColorPipeline() {
+    context_.vk.vkDestroyPipeline(context_.device, handle, nullptr);
+    context_.vk.vkDestroyPipelineLayout(context_.device, layout_, nullptr);
+}
+
+}
