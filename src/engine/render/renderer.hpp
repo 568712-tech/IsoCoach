@@ -28,11 +28,24 @@ struct MeshDraw {
     Mat4 model = Mat4::identity();
     std::array<float, 3> baseColor{1, 1, 1};
     Shading shading = Shading::Directional;
+    std::optional<std::size_t> material{};
+    std::size_t objectIndex{};
+};
+
+struct RenderStats {
+    std::size_t draws{};
+    std::size_t triangles{};
+    std::size_t visibleParts{};
+    std::size_t visibleObjects{};
+    std::size_t visibleMaterials{};
+    std::size_t textureBytes{};
+    double cpuMs{};
+    std::optional<double> gpuMs;
 };
 
 class Renderer {
 public:
-    explicit Renderer(const Window& window);
+    explicit Renderer(const Window& window, bool vsync = true);
     ~Renderer();
 
     Renderer(const Renderer&) = delete;
@@ -40,11 +53,15 @@ public:
 
     // The renderer owns uploaded meshes through its lifetime.
     MeshHandle createMesh(std::span<const Vertex> vertices, std::span<const uint32_t> indices = {});
+    std::size_t createTexture(const TextureData& texture);
+    std::size_t createMaterial(const MaterialData& material,
+                               const std::array<std::optional<std::size_t>, 5>& textures);
     // Returns true when a frame was queued for presentation.
     bool draw(const Camera& camera, std::span<const MeshDraw> draws,
               const DirectionalLight& light = {},
               const std::array<LocalLight, maxLocalLights>& localLights = {},
-              const Atmosphere& atmosphere = {}, ImDrawData* overlay = nullptr);
+              const Atmosphere& atmosphere = {}, ImDrawData* overlay = nullptr,
+              RenderStats* stats = nullptr);
     void resize();
     void enableOverlay();
     void processOverlayEvent(const SDL_Event& event);

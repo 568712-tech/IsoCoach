@@ -52,7 +52,7 @@ private:
 }
 
 ColorPipeline::ColorPipeline(const Context& context, VkFormat colorFormat, VkFormat depthFormat,
-                             VkDescriptorSetLayout sceneLayout)
+                             VkDescriptorSetLayout sceneLayout, VkDescriptorSetLayout materialLayout)
     : ColorPipeline(context) {
     const ShaderModule vertex(context, vertexCode, "src/shaders/vertex_color.vert");
     const ShaderModule fragment(context, fragmentCode, "src/shaders/vertex_color.frag");
@@ -66,6 +66,8 @@ ColorPipeline::ColorPipeline(const Context& context, VkFormat colorFormat, VkFor
         {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, position)},
         {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, color)},
         {2, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, normal)},
+        {3, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, uv)},
+        {4, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, tangent)},
     };
     auto vertexInput = info<VkPipelineVertexInputStateCreateInfo>(
         VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
@@ -114,15 +116,13 @@ ColorPipeline::ColorPipeline(const Context& context, VkFormat colorFormat, VkFor
     dynamic.dynamicStateCount = 2;
     dynamic.pDynamicStates = states;
 
-    const VkPushConstantRange constants{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(DrawConstants)};
     auto layoutInfo = info<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
-    layoutInfo.setLayoutCount = 1;
-    layoutInfo.pSetLayouts = &sceneLayout;
-    layoutInfo.pushConstantRangeCount = 1;
-    layoutInfo.pPushConstantRanges = &constants;
+    const VkDescriptorSetLayout layouts[]{sceneLayout, materialLayout};
+    layoutInfo.setLayoutCount = 2;
+    layoutInfo.pSetLayouts = layouts;
     check(context.vk.vkCreatePipelineLayout(context.device, &layoutInfo, nullptr, &layout_),
           "Create graphics pipeline layout");
-    context.name(VK_OBJECT_TYPE_PIPELINE_LAYOUT, layout_, "Vertex color scene and draw layout");
+    context.name(VK_OBJECT_TYPE_PIPELINE_LAYOUT, layout_, "Forward scene and material layout");
 
     auto rendering = info<VkPipelineRenderingCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO);
     rendering.colorAttachmentCount = 1;
@@ -143,8 +143,8 @@ ColorPipeline::ColorPipeline(const Context& context, VkFormat colorFormat, VkFor
     createInfo.pDynamicState = &dynamic;
     createInfo.layout = layout_;
     check(context.vk.vkCreateGraphicsPipelines(context.device, VK_NULL_HANDLE, 1, &createInfo,
-                                               nullptr, &handle), "Create vertex_color graphics pipeline");
-    context.name(VK_OBJECT_TYPE_PIPELINE, handle, "Vertex color forward pipeline");
+                                               nullptr, &handle), "Create opaque forward pipeline");
+    context.name(VK_OBJECT_TYPE_PIPELINE, handle, "Opaque forward pipeline");
 }
 
 ColorPipeline::~ColorPipeline() {

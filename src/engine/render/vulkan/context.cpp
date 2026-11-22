@@ -254,9 +254,15 @@ Context::Context(const Window& window) : Context() {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
     features.dynamicRendering = VK_TRUE;
     features.synchronization2 = VK_TRUE;
+    VkPhysicalDeviceFeatures supported{};
+    vkGetPhysicalDeviceFeatures(physicalDevice, &supported);
+    VkPhysicalDeviceFeatures enabled{};
+    enabled.textureCompressionBC = supported.textureCompressionBC;
+    textureCompressionBC = enabled.textureCompressionBC == VK_TRUE;
     const char* swapchainExtension = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     auto deviceInfo = info<VkDeviceCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
     deviceInfo.pNext = &features;
+    deviceInfo.pEnabledFeatures = &enabled;
     deviceInfo.queueCreateInfoCount = families.graphics == families.present ? 1 : 2;
     deviceInfo.pQueueCreateInfos = queues;
     deviceInfo.enabledExtensionCount = 1;
@@ -292,8 +298,9 @@ Context::Context(const Window& window) : Context() {
             VK_API_VERSION_MAJOR(version), VK_API_VERSION_MINOR(version), VK_API_VERSION_PATCH(version));
     SDL_Log("Vulkan driver: %s (%s), raw version 0x%x",
             driver.driverName, driver.driverInfo, chosenProperties.driverVersion);
-    SDL_Log("Vulkan enabled: dynamicRendering, synchronization2, VK_KHR_swapchain; "
-            "queue families graphics=%u present=%u", families.graphics, families.present);
+    SDL_Log("Vulkan enabled: dynamicRendering, synchronization2, VK_KHR_swapchain, BC textures %s; "
+            "queue families graphics=%u present=%u", textureCompressionBC ? "on" : "off",
+            families.graphics, families.present);
     const auto& limits = chosenProperties.limits;
     SDL_Log("Vulkan limits: maxPushConstantsSize=%u bytes, maxImageDimension2D=%u, "
             "maxColorAttachments=%u, timestampPeriod=%.3f ns", limits.maxPushConstantsSize,

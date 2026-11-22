@@ -16,11 +16,11 @@ struct WalkCamera {
     float pitch = 0.25f;
 
     void update(const FrameInput& input) {
-        constexpr float radiansPerPixel = 0.003f;
+        constexpr float radiansPerMouseUnit = 0.003f;
         constexpr float fullTurn = 2.0f * std::numbers::pi_v<float>;
         constexpr float pitchLimit = std::numbers::pi_v<float> / 2.0f - 0.01f;
-        yaw = std::remainder(yaw + input.lookX * radiansPerPixel, fullTurn);
-        pitch = std::clamp(pitch + input.lookY * radiansPerPixel, -pitchLimit, pitchLimit);
+        yaw = std::remainder(yaw + input.lookX * radiansPerMouseUnit, fullTurn);
+        pitch = std::clamp(pitch + input.lookY * radiansPerMouseUnit, -pitchLimit, pitchLimit);
 
         constexpr float speed = 4.0f;
         const float inputLength = std::hypot(input.moveRight, input.moveForward);

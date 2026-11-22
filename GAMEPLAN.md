@@ -10,21 +10,21 @@ The goal is not to implement every feature found in a commercial engine. The goa
 
 The repository currently has a compact structure:
 
-- `src/main.cpp` handles command-line arguments and starts the sample in `src/samples/cube_demo.cpp`.
+- `src/main.cpp` starts the pump station by default and selects the cube demo or benchmark by argument.
 - `src/engine/engine.*` owns resource upload, input sampling, scene update, and render submission.
 - `src/engine/assets/` defines CPU resources and their typed handles. `src/engine/scene/` defines scene components and transforms.
 - `src/engine/platform/window.*`: SDL3 window wrapper and drawable-size access.
 - `src/engine/math/mat4.hpp`: a small column-major matrix type, transform helpers, and Vulkan-style perspective projection.
 - `src/engine/render/renderer.hpp` defines the engine's renderer interface, GPU mesh handles, and draw packets.
 - `src/engine/render/vulkan/*`: Vulkan context/device setup, VMA-backed allocation, swapchain, pipeline, mesh upload, depth targets, and frame submission.
-- `src/shaders/vertex_color.*`: a vertex-color shader with optional directional diffuse lighting.
+- `src/shaders/vertex_color.*`: the forward shaders for legacy vertex-color and textured metallic-roughness materials.
 - `CMakeLists.txt`, `CMakePresets.json`, and `cmake/CompileShaders.cmake`: CMake configuration, dependency declarations, presets, and shader compilation.
-- `assets/`: present, but currently empty.
+- `assets/source/`: the Blender-exported pump asset. `src/tools/cook.cpp` builds the cooked archive staged beside the application.
 - Dependencies fetched at configure time include SDL3, volk, and VMA; Vulkan headers and glslc are found on the host.
 
-The current renderer supports triangle meshes, normals, depth testing, one directional light, and unlit or directionally lit vertex-color materials. The sample registers CPU resources, explicitly uploads its models, and submits model instances through a scene. Instances can share models, meshes, and materials.
+The current renderer supports depth-tested static triangles, unlit and lit materials, one directional light, and up to five local lights. It culls mesh parts, batches shared mesh-and-material pairs, and reports CPU/GPU frame timing and texture residency. The sample registers or loads CPU resources, explicitly uploads its models, and submits model instances through a scene.
 
-The major missing pieces are asset import, materials and texture sampling, scene/resource management, scalable draw submission, renderer diagnostics and profiling, and game runtime systems. No editor or content pipeline is present yet.
+The remaining work includes target-scale performance acceptance, larger asset upload and release workflows, shadows, and the minimum game runtime.
 
 ## Guiding decisions
 
@@ -110,6 +110,8 @@ The benchmark content list comprises an exterior approach and service yard, a pu
 
 Use CMake 3.25 or later, a C++20 compiler, and a Vulkan SDK with Vulkan 1.3 or later headers, `glslc`, and the Khronos validation layer. Ninja presets use the compiler on the shell's PATH. First-time configuration fetches the dependency versions pinned in `CMakeLists.txt`.
 
+CMake 3.30 and later fetch dependencies during the main configure step. If GitHub is unavailable and the pinned checkouts already exist, point CMake at them with `FETCHCONTENT_SOURCE_DIR_SDL3`, `FETCHCONTENT_SOURCE_DIR_VOLK`, `FETCHCONTENT_SOURCE_DIR_VMA`, and `FETCHCONTENT_SOURCE_DIR_IMGUI`. Each value should be the absolute path to the corresponding source checkout.
+
 ```powershell
 cmake --preset debug
 cmake --build --preset debug
@@ -124,9 +126,9 @@ cmake --build --preset vs-release
 
 The executables are `build/<debug|release>/bin/Diver.exe` with Ninja and `build/vs2022/bin/<Debug|Release>/Diver.exe` with Visual Studio. Debug requires validation by default. Install or register the SDK validation layer if Debug cannot find it. From PowerShell, set `$env:VK_LAYER_VALIDATE_SYNC = 'true'` before a Debug run to exercise synchronization validation. CMake invokes SDK `glslc` with the source path in the build log. The executable embeds the compiled shaders and the sample meshes are procedural, so the sample can start from any working directory.
 
-Launch without arguments for the interactive smoke test. Look for a color-faced cube lit by a directional light and a small yellow marker orbiting the cube. Resize the window, minimize it, and restore it. The view tracks the drawable aspect ratio and resumes on restore. Click to capture the mouse, look around, and use WASD or the arrow keys to move. Escape, focus loss, and minimize release capture. Returning to the window takes another click to capture. Close the window and check the Debug log for validation warnings or errors.
+Launch with `--cube` for the interactive foundation smoke test. Look for a color-faced cube lit by a directional light and a small yellow marker orbiting the cube. Resize the window, minimize it, and restore it. The view tracks the drawable aspect ratio and resumes on restore. Click to capture the mouse, look around, and use WASD or the arrow keys to move. Escape, focus loss, and minimize release capture. Returning to the window takes another click to capture. Close the window and check the Debug log for validation warnings or errors.
 
-Launch with `--reference` for the fixed 1920 × 1080 scene. It has a stationary camera, two overlapping color-faced cubes, and a fixed yellow directional-light marker. The nearer cube should occlude part of the farther one. The scene submits three draws and 32 triangles with zero texture bytes. Leave the window visible and at its initial size. The run discards 60 queued presentations, reports p50 and p95 for the next 360 frame intervals, and exits. FIFO pacing is part of the interval. At 60 Hz expect a median near 16.67 ms and a p95 at or under 16.92 ms. At other refresh rates compare against the display period shown in the log.
+Launch with `--reference` for the fixed 1920 × 1080 scene. It has a stationary camera, two overlapping color-faced cubes, and a fixed yellow directional-light marker. The nearer cube should occlude part of the farther one. The current renderer batches the three visible parts and 32 triangles into two draws. The renderer's 1 × 1 fallback texture is the only texture allocation. Leave the window visible and at its initial size. The run discards 60 queued presentations, reports p50 and p95 for the next 360 frame intervals, and exits. FIFO pacing is part of the interval. At 60 Hz expect a median near 16.67 ms and a p95 at or under 16.92 ms. At other refresh rates compare against the display period shown in the log.
 
 ### Vulkan resource ownership
 
@@ -188,9 +190,9 @@ This is a target organization, not a requirement to move every file immediately.
 
 Register mesh, material, texture, and model descriptions with `Resources::add`. A model contains one or more mesh and material pairs in a common local coordinate space. Descriptions are immutable, and handles and lookup references are stable for the life of their store. Handles are typed and validated against their owning store. Entries are append-only, so indices are never reused and generations are unnecessary. Resource registration, upload, and scene changes happen on the engine thread. CPU and GPU resources stay resident until engine shutdown.
 
-Call `Engine::upload(model)` after registering each model that will render. Upload is idempotent and shares GPU geometry across all models using the same CPU mesh. The current pipeline multiplies linear vertex RGB by a material RGB factor and supports unlit or directional shading. A base-color texture can be stored and referenced in the CPU descriptions. Models that require texture sampling produce a diagnostic at upload. GPU texture support is scheduled for Milestone 4.
+Call `Engine::upload(model)` after registering each model that will render. Upload is idempotent and shares GPU geometry, images, and material descriptors across models using the same CPU handles. Materials multiply linear vertex RGB by the material RGB factor, instance tint, and optional base-color sample. They support unlit, directional, and metallic-roughness shading.
 
-Populate a `Scene` with a camera, directional light, and model instances. `Engine::run` samples input, invokes the optional update callback, then gathers one draw per part of each instance marked visible. The optional presentation callback receives draw and triangle counts after a queued presentation. The reference sample uses the same cube model for two visible instances and includes a hidden instance to check visibility filtering. Frustum culling is scheduled for Milestone 5.
+Populate a `Scene` with a camera, lights, and model instances. `Engine::run` samples input, invokes the optional update callback, then gathers the parts of each instance marked visible. The renderer culls part bounds, then batches by material and mesh. The optional presentation callback receives counts and timing after a queued presentation. The reference sample uses one cube model for two visible instances, one hidden instance, and one instance outside the frustum.
 
 ### Coordinate and color conventions
 
@@ -232,6 +234,19 @@ The 1920 × 1080 Debug reference frame matched the Milestone 1 executable pixel 
 - Re-importing unchanged input produces stable output or a valid cache hit.
 - Invalid input produces actionable diagnostics, not a renderer crash.
 
+### Static asset workflow
+
+`DiverCook` uses vendored cgltf 1.15 (MIT, release tag `v1.15`) to import glTF 2.0 and GLB. It reads the default scene, or the first scene when no default is set. It handles indexed and implicit-index triangles, positions, normals, UV0, tangents, vertex color, opaque material slots, and core PNG/JPEG images from GLB, relative files, or base64 data URIs. The source and full node path are recorded in cooked data and node paths appear in the manifest. Required extensions other than `KHR_materials_unlit`, sparse indices, skinning, animation, morph targets, non-triangle primitives, non-opaque or double-sided materials, and UV sets other than UV0 for textures produce errors.
+
+glTF and Diver use right-handed, +Y-up coordinates in meters. The cooker bakes parent and child transforms into each part, uses inverse-transpose normals, and reverses triangle winding and tangent handedness for mirrored nodes. It generates area-weighted normals from shared indices where normals are absent. A missing tangent on a normal-mapped part is derived from the UV gradients, with splits for mirrored UVs. Degenerate UVs use the geometric normal. Tangents from the source are preferred when supplied.
+
+```powershell
+build/debug/bin/DiverCook.exe assets/source/pump_station.gltf build/pump_station.diver
+build/debug/bin/DiverCook.exe source.gltf model.diver --max-dimension=2048 --budget-mib=128
+```
+
+The cooker emits a versioned `.diver` file and adjacent `.manifest` with the input content hash, settings, node paths, and texture statistics. It always recooks when invoked. The built-in asset target depends on the station glTF, its geometry buffer, the station texture PNGs, and the cooker. The manifest's content hash includes the external buffers and images. CMake stages the station archive in `assets/` beside the executable, so the application can locate it from any working directory.
+
 ## Milestone 4: Build materials and a high-detail texture pipeline
 
 **Purpose:** Replace vertex color as the main surface appearance with authored, sampled materials while controlling memory and bandwidth.
@@ -262,6 +277,12 @@ The 1920 × 1080 Debug reference frame matched the Milestone 1 executable pixel 
 - Color and data textures use correct color spaces.
 - The asset build reports texture memory and rejects content exceeding configured limits.
 
+### Texture and material workflow
+
+The cooker uses the vendored stb_image and stb_dxt headers (MIT or public domain, revision `28d546d5eb77d4585506a20480f4de2e706dff4c`). The offline mip filter averages sRGB textures in linear light and renormalizes normal-map vectors. Opaque color and scalar maps use high-quality BC1 with an RGBA8 fallback. Normal maps use linear RGBA8 to preserve vector detail. The metallic-roughness map uses green for roughness and blue for metallic. Occlusion uses red and can share the same image as metallic-roughness. Emissive and base-color textures use sRGB. The cooker respects glTF filters and wrap modes, supports `--no-mips` and `--no-compression`, and rejects textures over `--max-dimension` or an aggregate `--budget-mib` that includes the RGBA8 fallback. The default limits are 4096 pixels per dimension and 512 MiB per archive. Vulkan checks BC support and actual resident allocation sizes, with the same 512 MiB limit across the renderer.
+
+The default station uses the same pump assembly in both pump positions. `assets/source/pump_station.gltf` contains the assembly and material swatches for the procedural station meshes. The station shares six sets of 1024 × 1024 base-color and normal maps with 512 × 512 packed occlusion, roughness, and metallic maps. The status, work, and warning lights share a 512 × 512 diffuser texture and use their existing per-instance light colors. Launch `Diver` for the station. Tab switches between overview and deck, E toggles power at the console, F toggles the flashlight, and F1 opens the existing controls.
+
 ## Milestone 5: Scale scene submission and GPU resource binding
 
 **Purpose:** Grow beyond a few draw calls without sacrificing clarity or correctness.
@@ -285,6 +306,18 @@ The 1920 × 1080 Debug reference frame matched the Milestone 1 executable pixel 
 - Culling and batching are measurable and correct.
 - Resource creation and destruction do not stall or invalidate in-flight work unexpectedly.
 
+### Submission and benchmark progress
+
+Each fenced frame slot owns its scene UBO and a growable object SSBO. The forward pass uses one descriptor set per material, allocated in pools of 32, and reuses samplers with identical settings. The renderer tests mesh bounds against all six Vulkan clip planes, sorts surviving parts by material and mesh, and emits instanced draws for shared pairs. Texture and mesh uploads use a staging copy and an upload fence. Resources remain resident for the engine lifetime.
+
+Run `Diver --station-benchmark` in Release for a fixed 90-second, 1920 × 1080 FIFO route through the existing station. It skips 10 seconds and reports p95 queued-present interval, CPU work excluding wait/acquire/present, and GPU time via fenced timestamp queries. It reports peak visible object, part, material, draw, and texture-allocation counts. Use the display refresh rate in the startup log to interpret the present interval. The route covers the overview, deck, and both pumps. Milestone 5 acceptance still requires the full target-scale scene on the minimum GPU and CPU. Batched large-asset uploads and deferred asset release remain open.
+
+### Recorded verification
+
+The current station asset cooked to identical archives in Ninja and Visual Studio 2022 Debug and Release. All four builds ran the cube reference from outside the asset directory and reported two draws, three visible parts, and 32 triangles. The p95 queued-present intervals were 4.301–4.339 ms at 240 Hz. Cooker checks covered mirrored hierarchy transforms, generated normals, missing textures and UVs, unsupported extensions, malformed input, dimension and memory limits, and repeatability. Comparing the exported positions and winding with the previous procedural geometry verified all 2,188 triangles per pump assembly. Vulkan frame captures verified the station overview and the textured machinery at close range.
+
+The 1080p Release station route on the RTX 5060 Laptop GPU with driver 621.01 and a 240 Hz display recorded 19,199 intervals. The p95 values were 8.292 ms queued-present interval, 0.091 ms CPU, and 0.371 ms GPU. Peaks were 12 visible objects, 27 parts, 11 materials, 18 draws, and 6,473,216 texture allocation bytes. A Debug route with synchronization validation and a separate 258-object smoke test reported no validation warnings or errors. The smoke test rendered 264 visible parts in 44 draws, crossed a material descriptor pool boundary, uploaded the RGBA8 texture variant, and survived two resizes. The interactive station smoke check used SDL events to verify overview/deck switching, console power, the flashlight, and the F1 overlay through rendered frames. A minimize/restore check recreated the swapchain and exited cleanly.
+
 ## Milestone 6: Upgrade lighting and image quality
 
 **Purpose:** Build visual features on the stable material pipeline.
@@ -303,6 +336,10 @@ The 1920 × 1080 Debug reference frame matched the Milestone 1 executable pixel 
 Do not attempt to add every modern rendering technique at once. Each pass adds resource transitions, memory, shader variants, and debugging work.
 
 **Completion criteria:** Materials and lighting are visually coherent across test assets, output is stable at the target resolution, and each added pass has a measured cost.
+
+### Lighting progress
+
+Textured metallic-roughness materials use a GGX specular term with the existing directional and local lights. The forward fragment shader applies a highlight shoulder to these materials before fog and sRGB output. The station keeps its existing light controls and light layout. Shadow maps, image-based lighting, and material debug views remain open.
 
 ## Milestone 7: Complete the minimum game runtime
 

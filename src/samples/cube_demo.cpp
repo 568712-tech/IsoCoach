@@ -86,8 +86,9 @@ bool runReference(Engine& engine, Scene& scene) {
     std::size_t presented = 0;
     FrameStats stats;
     engine.run(scene, {}, [&](const FrameStats& frame) {
-        if (frame.draws != 3 || frame.triangles != 32) {
-            throw std::runtime_error("Reference scene must submit three draws and 32 triangles");
+        if (frame.draws != 2 || frame.triangles != 32 || frame.visibleParts != 3 ||
+            frame.visibleObjects != 3 || frame.visibleMaterials != 2) {
+            throw std::runtime_error("Reference scene must cull one offscreen cube and batch the visible cubes");
         }
         stats = frame;
         const auto now = Clock::now();
@@ -102,9 +103,11 @@ bool runReference(Engine& engine, Scene& scene) {
         return false;
     }
     std::ranges::sort(samples);
-    std::printf("Reference: %zu frame intervals, %zu draws, %zu triangles, 0 texture bytes. "
+    std::printf("Reference: %zu frame intervals, %zu draws, %zu visible parts, %zu triangles, "
+                "%zu texture allocation bytes. "
                 "Queued-present interval p50 %.3f ms, p95 %.3f ms.\n",
-                sampleCount, stats.draws, stats.triangles, samples[sampleCount / 2 - 1],
+                sampleCount, stats.draws, stats.visibleParts, stats.triangles, stats.textureBytes,
+                samples[sampleCount / 2 - 1],
                 samples[sampleCount * 95 / 100 - 1]);
     return true;
 }
@@ -134,6 +137,7 @@ bool runCubeDemo(bool reference) {
     if (reference) {
         scene.instances.push_back({cube, {.position = {0.6f, -0.35f, -2.5f}}});
         scene.instances.push_back({cube, {}, false});
+        scene.instances.push_back({cube, {.position = {200, 0, 0}}});
     }
     scene.instances.push_back({marker});
 

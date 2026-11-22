@@ -2,6 +2,6 @@
 
 namespace diver::samples {
 
-void runPumpStation();
+bool runPumpStation(bool benchmark = false);
 
 }

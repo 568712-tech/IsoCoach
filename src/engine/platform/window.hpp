@@ -1,10 +1,29 @@
 #pragma once
 
 #include <utility>
+#include <vector>
 
 struct SDL_Window;
 
 namespace diver {
+
+enum class WindowMode { Windowed, BorderlessFullscreen, ExclusiveFullscreen };
+
+struct Resolution {
+    int width{};
+    int height{};
+    bool operator==(const Resolution&) const = default;
+};
+
+struct DisplaySettings {
+    WindowMode mode{};
+    Resolution resolution{};
+};
+
+struct DisplayOptions {
+    std::vector<Resolution> windowed;
+    std::vector<Resolution> exclusive;
+};
 
 class Window {
 public:
@@ -16,6 +35,9 @@ public:
 
     SDL_Window* native() const { return window_; }
     std::pair<int, int> pixelSize() const;
+    DisplayOptions displayOptions() const;
+    DisplaySettings displaySettings() const;
+    bool setDisplaySettings(DisplaySettings settings);
     bool drawable() const;
 
 private:

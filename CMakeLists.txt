@@ -45,6 +45,10 @@ option(DIVER_ENABLE_VALIDATION
 # Dependencies
 # --------------------------------------------------
 
+# Populate dependencies directly when supported, without generator-specific sub-builds.
+if(POLICY CMP0168)
+    cmake_policy(SET CMP0168 NEW)
+endif()
 include(FetchContent)
 
 find_package(Vulkan 1.3 REQUIRED COMPONENTS glslc)
@@ -159,6 +163,7 @@ endfunction()
 # --------------------------------------------------
 
 add_library(DiverEngine STATIC
+    src/engine/assets/cooked_model.cpp
     src/engine/assets/resources.cpp
     src/engine/scene/scene.cpp
     src/engine/engine.cpp
@@ -215,6 +220,18 @@ target_compile_definitions(DiverEngine
 
 diver_set_warnings(DiverEngine)
 
+add_executable(DiverCook
+    src/tools/cook.cpp
+    src/engine/assets/cooked_model.cpp
+    src/engine/assets/resources.cpp
+)
+target_include_directories(DiverCook PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(DiverCook SYSTEM PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cgltf"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb"
+)
+diver_set_warnings(DiverCook)
+
 # --------------------------------------------------
 # Application
 # --------------------------------------------------
@@ -234,6 +251,28 @@ target_link_libraries(Diver
 )
 
 diver_set_warnings(Diver)
+
+set(DIVER_STATION_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/assets/source/pump_station.gltf")
+set(DIVER_STATION_COOKED "${CMAKE_CURRENT_BINARY_DIR}/assets/$<CONFIG>/pump_station.diver")
+file(GLOB DIVER_STATION_TEXTURES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/source/station-textures/*.png")
+add_custom_command(
+    OUTPUT "${DIVER_STATION_COOKED}" "${DIVER_STATION_COOKED}.manifest"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/assets/$<CONFIG>"
+    COMMAND DiverCook "${DIVER_STATION_SOURCE}" "${DIVER_STATION_COOKED}"
+    DEPENDS DiverCook "${DIVER_STATION_SOURCE}" "${CMAKE_CURRENT_SOURCE_DIR}/assets/source/pump_station.bin"
+        ${DIVER_STATION_TEXTURES}
+    COMMENT "Cooking the pumping station asset"
+    VERBATIM
+)
+add_custom_target(DiverAssets
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:Diver>/assets"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${DIVER_STATION_COOKED}"
+        "$<TARGET_FILE_DIR:Diver>/assets/pump_station.diver"
+    DEPENDS "${DIVER_STATION_COOKED}" "${DIVER_STATION_COOKED}.manifest"
+    VERBATIM
+)
+add_dependencies(Diver DiverAssets)
 
 # --------------------------------------------------
 # Windows SDL3 runtime

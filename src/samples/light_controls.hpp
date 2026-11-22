@@ -4,16 +4,21 @@
 
 #include <optional>
 
-namespace diver::samples {
+namespace diver {
+
+struct FrameControls;
+
+namespace samples {
 
 enum PumpLight : std::size_t { portWorkLight, starboardWorkLight, warningBeacon, flashlightLight, localLightCount };
 static_assert(localLightCount <= maxLocalLights);
 
 class LightControls {
 public:
-    void draw(const Scene& scene, float fps, bool panelOpen, bool mouseCaptured);
+    void draw(const Scene& scene, float fps, bool panelOpen, bool mouseCaptured,
+              FrameControls& controls);
     void apply(Scene& scene, const std::array<float, localLightCount>& fullPower,
-               float overheadFullPower) const;
+               float overheadFullPower, float overheadOutput) const;
 
 private:
     void drawLighting(const Scene& scene);
@@ -31,4 +36,5 @@ private:
     bool styleReady_{};
 };
 
+}
 }

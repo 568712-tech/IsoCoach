@@ -36,7 +36,7 @@ VkCompositeAlphaFlagBitsKHR chooseAlpha(VkCompositeAlphaFlagsKHR supported) {
 
 }
 
-Swapchain::Swapchain(const Context& context, const Window& window, VkSwapchainKHR previous)
+Swapchain::Swapchain(const Context& context, const Window& window, VkSwapchainKHR previous, bool vsync)
     : Swapchain(context) {
     VkSurfaceCapabilitiesKHR capabilities{};
     check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(context.physicalDevice, context.surface,
@@ -87,6 +87,21 @@ Swapchain::Swapchain(const Context& context, const Window& window, VkSwapchainKH
     createInfo.preTransform = capabilities.currentTransform;
     createInfo.compositeAlpha = chooseAlpha(capabilities.supportedCompositeAlpha);
     createInfo.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    const char* presentModeName = "FIFO";
+    if (!vsync) {
+        const auto modes = enumerate<VkPresentModeKHR>(
+            [&](auto* count, auto* data) {
+                return vkGetPhysicalDeviceSurfacePresentModesKHR(context.physicalDevice,
+                                                                 context.surface, count, data);
+            }, "Enumerate surface present modes");
+        if (std::ranges::find(modes, VK_PRESENT_MODE_IMMEDIATE_KHR) != modes.end()) {
+            createInfo.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+            presentModeName = "Immediate";
+        } else if (std::ranges::find(modes, VK_PRESENT_MODE_MAILBOX_KHR) != modes.end()) {
+            createInfo.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+            presentModeName = "Mailbox";
+        }
+    }
     createInfo.clipped = VK_TRUE;
     createInfo.oldSwapchain = previous;
     const auto result = context.vk.vkCreateSwapchainKHR(context.device, &createInfo, nullptr, &handle);
@@ -121,9 +136,9 @@ Swapchain::Swapchain(const Context& context, const Window& window, VkSwapchainKH
         context.name(VK_OBJECT_TYPE_SEMAPHORE, image.readyToPresent, (label + " present ready").c_str());
     }
     const auto* display = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window.native()));
-    SDL_Log("Vulkan swapchain: %ux%u, %s (sRGB nonlinear), %s depth, FIFO, %u images, display %.2f Hz",
+    SDL_Log("Vulkan swapchain: %ux%u, %s (sRGB nonlinear), %s depth, %s, %u images, display %.2f Hz",
             extent.width, extent.height, formatName(format), formatName(context.depthFormat),
-            static_cast<uint32_t>(images.size()), display ? display->refresh_rate : 0.0f);
+            presentModeName, static_cast<uint32_t>(images.size()), display ? display->refresh_rate : 0.0f);
 }
 
 Swapchain::~Swapchain() {

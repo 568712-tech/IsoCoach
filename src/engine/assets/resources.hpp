@@ -41,21 +41,49 @@ struct MeshData {
 using MeshResource = ResourceHandle<MeshData>;
 
 enum class ColorSpace { Linear, Srgb };
+enum class TextureFilter { Nearest, Linear };
+enum class TextureWrap { Repeat, Clamp, Mirror };
+
+struct SamplerData {
+    TextureFilter mag = TextureFilter::Linear;
+    TextureFilter min = TextureFilter::Linear;
+    TextureFilter mip = TextureFilter::Linear;
+    bool useMips = true;
+    TextureWrap u = TextureWrap::Repeat;
+    TextureWrap v = TextureWrap::Repeat;
+    bool operator==(const SamplerData&) const = default;
+};
+
+struct TextureMip {
+    std::vector<uint8_t> rgba8;
+    std::vector<uint8_t> bc1;
+};
 
 struct TextureData {
     uint32_t width{};
     uint32_t height{};
     ColorSpace colorSpace = ColorSpace::Linear;
     std::vector<uint8_t> rgba8;
+    std::vector<TextureMip> mips; // When present, includes level zero in both formats.
+    SamplerData sampler{};
 };
 using TextureResource = ResourceHandle<TextureData>;
 
-enum class Shading { Directional, Unlit };
+enum class Shading { Directional, Unlit, MetallicRoughness };
 
 struct MaterialData {
     Shading shading = Shading::Directional;
     std::array<float, 3> baseColor{1, 1, 1};
-    std::optional<TextureResource> baseColorTexture;
+    std::optional<TextureResource> baseColorTexture{};
+    std::optional<TextureResource> normalTexture{};
+    std::optional<TextureResource> metallicRoughnessTexture{};
+    std::optional<TextureResource> occlusionTexture{};
+    std::optional<TextureResource> emissiveTexture{};
+    float metallic = 0;
+    float roughness = 1;
+    float normalScale = 1;
+    float occlusionStrength = 1;
+    std::array<float, 3> emissive{};
 };
 using MaterialResource = ResourceHandle<MaterialData>;
 

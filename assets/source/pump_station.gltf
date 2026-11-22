@@ -1,0 +1,1093 @@
+{
+  "asset": {
+    "generator": "Diver station material authoring",
+    "version": "2.0"
+  },
+  "scene": 0,
+  "scenes": [
+    {
+      "name": "Pump Assembly and Station Surfaces",
+      "nodes": [
+        4,
+        7
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "mesh": 0,
+      "name": "Machined Flanges",
+      "translation": [
+        0.019447701051831245,
+        2.1773836612701416,
+        -0.03244183957576752
+      ]
+    },
+    {
+      "mesh": 1,
+      "name": "Pump Mount",
+      "translation": [
+        0.005862466525286436,
+        1.3320634365081787,
+        0.8073544502258301
+      ]
+    },
+    {
+      "mesh": 2,
+      "name": "Safety Bands",
+      "translation": [
+        0.025359787046909332,
+        1.8937499523162842,
+        0.4701249897480011
+      ]
+    },
+    {
+      "mesh": 3,
+      "name": "Teal Pump Casing",
+      "translation": [
+        0.011620779521763325,
+        1.9423092603683472,
+        -0.46880295872688293
+      ]
+    },
+    {
+      "children": [
+        0,
+        1,
+        2,
+        3,
+        5,
+        6
+      ],
+      "name": "Pump Assembly"
+    },
+    {
+      "name": "Concrete Foundation",
+      "mesh": 4,
+      "translation": [
+        0.005862466525286436,
+        1.3320634365081787,
+        0.8073544502258301
+      ]
+    },
+    {
+      "name": "Fasteners",
+      "mesh": 5,
+      "translation": [
+        0.005862466525286436,
+        1.3320634365081787,
+        0.8073544502258301
+      ]
+    },
+    {
+      "name": "Station Surfaces",
+      "children": [
+        8,
+        9,
+        10,
+        11,
+        12
+      ],
+      "translation": [
+        2.85,
+        0.5,
+        0
+      ]
+    },
+    {
+      "name": "Diamond-Tread Deck",
+      "mesh": 6,
+      "translation": [
+        0.0,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "Powder-Coated Steel",
+      "mesh": 7,
+      "translation": [
+        1.2,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "Prismatic Diffuser",
+      "mesh": 8,
+      "translation": [
+        2.4,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "Service Room Concrete",
+      "mesh": 9,
+      "translation": [
+        3.5999999999999996,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "Printed Placards",
+      "mesh": 10,
+      "translation": [
+        4.8,
+        0,
+        0
+      ]
+    }
+  ],
+  "materials": [
+    {
+      "name": "Brushed Steel",
+      "pbrMetallicRoughness": {
+        "baseColorTexture": {
+          "index": 0
+        },
+        "baseColorFactor": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "metallicFactor": 1,
+        "roughnessFactor": 1,
+        "metallicRoughnessTexture": {
+          "index": 1
+        }
+      },
+      "occlusionTexture": {
+        "index": 1,
+        "strength": 0.75
+      },
+      "normalTexture": {
+        "index": 2,
+        "scale": 0.7
+      }
+    },
+    {
+      "name": "Dark Powder-Coated Steel",
+      "pbrMetallicRoughness": {
+        "baseColorTexture": {
+          "index": 3
+        },
+        "baseColorFactor": [
+          0.33,
+          0.44,
+          0.49,
+          1
+        ],
+        "metallicFactor": 1,
+        "roughnessFactor": 1,
+        "metallicRoughnessTexture": {
+          "index": 4
+        }
+      },
+      "occlusionTexture": {
+        "index": 4,
+        "strength": 0.75
+      },
+      "normalTexture": {
+        "index": 5,
+        "scale": 0.75
+      }
+    },
+    {
+      "name": "Safety Enamel",
+      "pbrMetallicRoughness": {
+        "baseColorTexture": {
+          "index": 6
+        },
+        "baseColorFactor": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "metallicFactor": 1,
+        "roughnessFactor": 1,
+        "metallicRoughnessTexture": {
+          "index": 7
+        }
+      },
+      "occlusionTexture": {
+        "index": 7,
+        "strength": 0.75
+      },
+      "normalTexture": {
+        "index": 8,
+        "scale": 0.75
+      }
+    },
+    {
+      "name": "Teal Enamel over Cast Iron",
+      "pbrMetallicRoughness": {
+        "baseColorTexture": {
+          "index": 9
+        },
+        "baseColorFactor": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "metallicFactor": 1,
+        "roughnessFactor": 1,
+        "metallicRoughnessTexture": {
+          "index": 10
+        }
+      },
+      "occlusionTexture": {
+        "index": 10,
+        "strength": 0.75
+      },
+      "normalTexture": {
+        "index": 11,
+        "scale": 0.85
+      }
+    },
+    {
+      "name": "Salt-Weathered Concrete",
+      "pbrMetallicRoughness": {
+        "baseColorTexture": {
+          "index": 12
+        },
+        "baseColorFactor": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "metallicFactor": 1,
+        "roughnessFactor": 1,
+        "metallicRoughnessTexture": {
+          "index": 13
+        }
+      },
+      "occlusionTexture": {
+        "index": 13,
+        "strength": 0.75
+      },
+      "normalTexture": {
+        "index": 14,
+        "scale": 0.85
+      }
+    },
+    {
+      "name": "Darkened Steel Fasteners",
+      "pbrMetallicRoughness": {
+        "baseColorTexture": {
+          "index": 0
+        },
+        "baseColorFactor": [
+          0.29,
+          0.35,
+          0.39,
+          1
+        ],
+        "metallicFactor": 1,
+        "roughnessFactor": 1,
+        "metallicRoughnessTexture": {
+          "index": 1
+        }
+      },
+      "occlusionTexture": {
+        "index": 1,
+        "strength": 0.75
+      },
+      "normalTexture": {
+        "index": 2,
+        "scale": 0.7
+      }
+    },
+    {
+      "name": "Diamond-Tread Deck",
+      "pbrMetallicRoughness": {
+        "baseColorTexture": {
+          "index": 15
+        },
+        "baseColorFactor": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "metallicFactor": 1,
+        "roughnessFactor": 1,
+        "metallicRoughnessTexture": {
+          "index": 16
+        }
+      },
+      "occlusionTexture": {
+        "index": 16,
+        "strength": 0.75
+      },
+      "normalTexture": {
+        "index": 17,
+        "scale": 0.72
+      }
+    },
+    {
+      "name": "Powder-Coated Steel",
+      "pbrMetallicRoughness": {
+        "baseColorTexture": {
+          "index": 3
+        },
+        "baseColorFactor": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "metallicFactor": 1,
+        "roughnessFactor": 1,
+        "metallicRoughnessTexture": {
+          "index": 4
+        }
+      },
+      "occlusionTexture": {
+        "index": 4,
+        "strength": 0.75
+      },
+      "normalTexture": {
+        "index": 5,
+        "scale": 0.75
+      }
+    },
+    {
+      "name": "Prismatic Diffuser",
+      "pbrMetallicRoughness": {
+        "baseColorTexture": {
+          "index": 18
+        },
+        "baseColorFactor": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "metallicFactor": 0,
+        "roughnessFactor": 1
+      },
+      "extensions": {
+        "KHR_materials_unlit": {}
+      }
+    },
+    {
+      "name": "Service Room Concrete",
+      "pbrMetallicRoughness": {
+        "baseColorTexture": {
+          "index": 19
+        },
+        "metallicFactor": 0,
+        "roughnessFactor": 0.88
+      },
+      "normalTexture": {
+        "index": 20,
+        "scale": 0.85
+      }
+    },
+    {
+      "name": "Printed Placards",
+      "pbrMetallicRoughness": {
+        "baseColorTexture": {
+          "index": 21
+        },
+        "metallicFactor": 0,
+        "roughnessFactor": 0.86
+      },
+      "emissiveTexture": {
+        "index": 21
+      },
+      "emissiveFactor": [
+        0.39,
+        0.39,
+        0.39
+      ]
+    }
+  ],
+  "meshes": [
+    {
+      "name": "Machined Flanges",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TEXCOORD_0": 2
+          },
+          "indices": 3,
+          "material": 0
+        }
+      ]
+    },
+    {
+      "name": "Mount and Fasteners",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 4,
+            "NORMAL": 5,
+            "TEXCOORD_0": 6
+          },
+          "indices": 16,
+          "material": 1
+        }
+      ]
+    },
+    {
+      "name": "Safety Bands",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 8,
+            "NORMAL": 9,
+            "TEXCOORD_0": 10
+          },
+          "indices": 11,
+          "material": 2
+        }
+      ]
+    },
+    {
+      "name": "Teal Pump Casing",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 12,
+            "NORMAL": 13,
+            "TEXCOORD_0": 14
+          },
+          "indices": 15,
+          "material": 3
+        }
+      ]
+    },
+    {
+      "name": "Concrete Foundation",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 4,
+            "NORMAL": 5,
+            "TEXCOORD_0": 6
+          },
+          "indices": 17,
+          "material": 4
+        }
+      ]
+    },
+    {
+      "name": "Fasteners",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 4,
+            "NORMAL": 5,
+            "TEXCOORD_0": 6
+          },
+          "indices": 18,
+          "material": 5
+        }
+      ]
+    },
+    {
+      "name": "Diamond-Tread Deck",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 19,
+            "NORMAL": 20,
+            "TEXCOORD_0": 21
+          },
+          "indices": 22,
+          "material": 6
+        }
+      ]
+    },
+    {
+      "name": "Powder-Coated Steel",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 19,
+            "NORMAL": 20,
+            "TEXCOORD_0": 21
+          },
+          "indices": 22,
+          "material": 7
+        }
+      ]
+    },
+    {
+      "name": "Prismatic Diffuser",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 19,
+            "NORMAL": 20,
+            "TEXCOORD_0": 21
+          },
+          "indices": 22,
+          "material": 8
+        }
+      ]
+    },
+    {
+      "name": "Service Room Concrete",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 19,
+            "NORMAL": 20,
+            "TEXCOORD_0": 21
+          },
+          "indices": 22,
+          "material": 9
+        }
+      ]
+    },
+    {
+      "name": "Printed Placards",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 19,
+            "NORMAL": 20,
+            "TEXCOORD_0": 21
+          },
+          "indices": 22,
+          "material": 10
+        }
+      ]
+    }
+  ],
+  "textures": [
+    {
+      "sampler": 0,
+      "source": 0
+    },
+    {
+      "sampler": 0,
+      "source": 1
+    },
+    {
+      "sampler": 0,
+      "source": 2
+    },
+    {
+      "sampler": 0,
+      "source": 3
+    },
+    {
+      "sampler": 0,
+      "source": 4
+    },
+    {
+      "sampler": 0,
+      "source": 5
+    },
+    {
+      "sampler": 0,
+      "source": 6
+    },
+    {
+      "sampler": 0,
+      "source": 7
+    },
+    {
+      "sampler": 0,
+      "source": 8
+    },
+    {
+      "sampler": 0,
+      "source": 9
+    },
+    {
+      "sampler": 0,
+      "source": 10
+    },
+    {
+      "sampler": 0,
+      "source": 11
+    },
+    {
+      "sampler": 0,
+      "source": 12
+    },
+    {
+      "sampler": 0,
+      "source": 13
+    },
+    {
+      "sampler": 0,
+      "source": 14
+    },
+    {
+      "sampler": 0,
+      "source": 15
+    },
+    {
+      "sampler": 0,
+      "source": 16
+    },
+    {
+      "sampler": 0,
+      "source": 17
+    },
+    {
+      "sampler": 0,
+      "source": 18
+    },
+    {
+      "sampler": 0,
+      "source": 19
+    },
+    {
+      "sampler": 0,
+      "source": 20
+    },
+    {
+      "sampler": 0,
+      "source": 21
+    }
+  ],
+  "images": [
+    {
+      "name": "steel-base",
+      "uri": "station-textures/steel-base.png"
+    },
+    {
+      "name": "steel-orm",
+      "uri": "station-textures/steel-orm.png"
+    },
+    {
+      "name": "steel-normal",
+      "uri": "station-textures/steel-normal.png"
+    },
+    {
+      "name": "enamel-base",
+      "uri": "station-textures/enamel-base.png"
+    },
+    {
+      "name": "enamel-orm",
+      "uri": "station-textures/enamel-orm.png"
+    },
+    {
+      "name": "enamel-normal",
+      "uri": "station-textures/enamel-normal.png"
+    },
+    {
+      "name": "safety-base",
+      "uri": "station-textures/safety-base.png"
+    },
+    {
+      "name": "safety-orm",
+      "uri": "station-textures/safety-orm.png"
+    },
+    {
+      "name": "safety-normal",
+      "uri": "station-textures/safety-normal.png"
+    },
+    {
+      "name": "cast-base",
+      "uri": "station-textures/cast-base.png"
+    },
+    {
+      "name": "cast-orm",
+      "uri": "station-textures/cast-orm.png"
+    },
+    {
+      "name": "cast-normal",
+      "uri": "station-textures/cast-normal.png"
+    },
+    {
+      "name": "concrete-base",
+      "uri": "station-textures/concrete-base.png"
+    },
+    {
+      "name": "concrete-orm",
+      "uri": "station-textures/concrete-orm.png"
+    },
+    {
+      "name": "concrete-normal",
+      "uri": "station-textures/concrete-normal.png"
+    },
+    {
+      "name": "deck-base",
+      "uri": "station-textures/deck-base.png"
+    },
+    {
+      "name": "deck-orm",
+      "uri": "station-textures/deck-orm.png"
+    },
+    {
+      "name": "deck-normal",
+      "uri": "station-textures/deck-normal.png"
+    },
+    {
+      "name": "lens-base",
+      "uri": "station-textures/lens-base.png"
+    },
+    {
+      "name": "room-wall-base",
+      "uri": "station-textures/room-wall-base.png"
+    },
+    {
+      "name": "room-wall-normal",
+      "uri": "station-textures/room-wall-normal.png"
+    },
+    {
+      "name": "room-placards",
+      "uri": "station-textures/room-placards.png"
+    }
+  ],
+  "accessors": [
+    {
+      "bufferView": 0,
+      "componentType": 5126,
+      "count": 1032,
+      "max": [
+        1.420552372932434,
+        1.2726161479949951,
+        1.4524418115615845
+      ],
+      "min": [
+        -1.4594477415084839,
+        -1.9153835773468018,
+        -1.5975580215454102
+      ],
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 1,
+      "componentType": 5126,
+      "count": 1032,
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 2,
+      "componentType": 5126,
+      "count": 1032,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 3,
+      "componentType": 5123,
+      "count": 2952,
+      "type": "SCALAR"
+    },
+    {
+      "bufferView": 4,
+      "componentType": 5126,
+      "count": 369,
+      "max": [
+        1.9641375541687012,
+        1.4403717517852783,
+        0.8726454973220825
+      ],
+      "min": [
+        -1.9758625030517578,
+        -1.3220634460449219,
+        -2.4873545169830322
+      ],
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 5,
+      "componentType": 5126,
+      "count": 369,
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 6,
+      "componentType": 5126,
+      "count": 369,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 7,
+      "componentType": 5123,
+      "count": 660,
+      "type": "SCALAR"
+    },
+    {
+      "bufferView": 8,
+      "componentType": 5126,
+      "count": 328,
+      "max": [
+        1.2486402988433838,
+        1.0762500762939453,
+        0.5368749499320984
+      ],
+      "min": [
+        -1.2993597984313965,
+        -1.6077500581741333,
+        -2.013124942779541
+      ],
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 9,
+      "componentType": 5126,
+      "count": 328,
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 10,
+      "componentType": 5126,
+      "count": 328,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 11,
+      "componentType": 5123,
+      "count": 960,
+      "type": "SCALAR"
+    },
+    {
+      "bufferView": 12,
+      "componentType": 5126,
+      "count": 941,
+      "max": [
+        1.4793792963027954,
+        1.737690806388855,
+        1.248802900314331
+      ],
+      "min": [
+        -1.502620816230774,
+        -1.5723093748092651,
+        -1.0711970329284668
+      ],
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 13,
+      "componentType": 5126,
+      "count": 941,
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 14,
+      "componentType": 5126,
+      "count": 941,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 15,
+      "componentType": 5123,
+      "count": 1992,
+      "type": "SCALAR"
+    },
+    {
+      "bufferView": 16,
+      "type": "SCALAR",
+      "componentType": 5123,
+      "count": 192
+    },
+    {
+      "bufferView": 17,
+      "type": "SCALAR",
+      "componentType": 5123,
+      "count": 36
+    },
+    {
+      "bufferView": 18,
+      "type": "SCALAR",
+      "componentType": 5123,
+      "count": 432
+    },
+    {
+      "bufferView": 19,
+      "type": "VEC3",
+      "componentType": 5126,
+      "count": 4,
+      "min": [
+        -0.5,
+        -0.5,
+        0
+      ],
+      "max": [
+        0.5,
+        0.5,
+        0
+      ]
+    },
+    {
+      "bufferView": 20,
+      "type": "VEC3",
+      "componentType": 5126,
+      "count": 4
+    },
+    {
+      "bufferView": 21,
+      "type": "VEC2",
+      "componentType": 5126,
+      "count": 4
+    },
+    {
+      "bufferView": 22,
+      "type": "SCALAR",
+      "componentType": 5123,
+      "count": 6
+    }
+  ],
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteOffset": 0,
+      "byteLength": 12384,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 12384,
+      "byteLength": 12384,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 24768,
+      "byteLength": 8256,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 33024,
+      "byteLength": 5904,
+      "target": 34963
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 38928,
+      "byteLength": 4428,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 43356,
+      "byteLength": 4428,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 47784,
+      "byteLength": 2952,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 50736,
+      "byteLength": 1320,
+      "target": 34963
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 52056,
+      "byteLength": 3936,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 55992,
+      "byteLength": 3936,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 59928,
+      "byteLength": 2624,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 62552,
+      "byteLength": 1920,
+      "target": 34963
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 64472,
+      "byteLength": 11292,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 75764,
+      "byteLength": 11292,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 87056,
+      "byteLength": 7528,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 94584,
+      "byteLength": 3984,
+      "target": 34963
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 98568,
+      "byteLength": 384,
+      "target": 34963
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 98952,
+      "byteLength": 72,
+      "target": 34963
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 99024,
+      "byteLength": 864,
+      "target": 34963
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 99888,
+      "byteLength": 48,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 99936,
+      "byteLength": 48,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 99984,
+      "byteLength": 32,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 100016,
+      "byteLength": 12,
+      "target": 34963
+    }
+  ],
+  "samplers": [
+    {
+      "magFilter": 9729,
+      "minFilter": 9987
+    }
+  ],
+  "buffers": [
+    {
+      "byteLength": 100028,
+      "uri": "pump_station.bin"
+    }
+  ],
+  "extensionsUsed": [
+    "KHR_materials_unlit"
+  ]
+}

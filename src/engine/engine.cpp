@@ -14,6 +14,12 @@
 namespace diver {
 namespace {
 
+using Clock = std::chrono::steady_clock;
+
+double elapsedMs(Clock::time_point from) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - from).count();
+}
+
 void captureMouse(const Window& window, bool enabled) {
     if (!SDL_SetWindowRelativeMouseMode(window.native(), enabled)) {
         throw std::runtime_error(std::string("Set relative mouse mode: ") + SDL_GetError());
@@ -23,21 +29,18 @@ void captureMouse(const Window& window, bool enabled) {
 }
 
 struct Engine::RenderState {
-    struct UploadedMesh {
-        std::optional<MeshHandle> handle;
-        std::size_t triangles{};
-    };
-
-    explicit RenderState(const Window& window) : renderer(window) {}
+    RenderState(const Window& window, bool vsync) : renderer(window, vsync) {}
 
     Renderer renderer;
-    std::vector<UploadedMesh> meshes;
+    std::vector<std::optional<MeshHandle>> meshes;
+    std::vector<std::optional<std::size_t>> textures;
+    std::vector<std::optional<std::size_t>> materials;
     std::vector<bool> uploadedModels;
     std::vector<MeshDraw> draws;
 };
 
-Engine::Engine(int width, int height, const char* title)
-    : window_(title, width, height), render_(std::make_unique<RenderState>(window_)) {}
+Engine::Engine(int width, int height, const char* title, bool vsync)
+    : window_(title, width, height), render_(std::make_unique<RenderState>(window_, vsync)) {}
 
 Engine::~Engine() = default;
 
@@ -51,20 +54,33 @@ void Engine::upload(ModelResource model) {
         return;
     }
     for (const auto& part : parts) {
-        if (resources_.get(part.material).baseColorTexture) {
-            throw std::invalid_argument("The vertex-color renderer requires an untextured material");
+        const auto& material = resources_.get(part.material);
+        const auto materialIndex = part.material.index_;
+        if (materialIndex >= render_->materials.size()) {
+            render_->materials.resize(materialIndex + 1);
         }
-    }
-    for (const auto& part : parts) {
+        if (!render_->materials[materialIndex]) {
+            const std::array maps{material.baseColorTexture, material.normalTexture,
+                material.metallicRoughnessTexture, material.occlusionTexture, material.emissiveTexture};
+            std::array<std::optional<std::size_t>, 5> handles{};
+            for (std::size_t i = 0; i < maps.size(); ++i) {
+                if (!maps[i]) continue;
+                const auto index = maps[i]->index_;
+                if (index >= render_->textures.size()) render_->textures.resize(index + 1);
+                auto& texture = render_->textures[index];
+                if (!texture) texture = render_->renderer.createTexture(resources_.get(*maps[i]));
+                handles[i] = texture;
+            }
+            render_->materials[materialIndex] = render_->renderer.createMaterial(material, handles);
+        }
         const auto index = part.mesh.index_;
         if (index >= render_->meshes.size()) {
             render_->meshes.resize(index + 1);
         }
         auto& uploaded = render_->meshes[index];
-        if (!uploaded.handle) {
+        if (!uploaded) {
             const auto& mesh = resources_.get(part.mesh);
-            uploaded.handle = render_->renderer.createMesh(mesh.vertices, mesh.indices);
-            uploaded.triangles = (mesh.indices.empty() ? mesh.vertices.size() : mesh.indices.size()) / 3;
+            uploaded = render_->renderer.createMesh(mesh.vertices, mesh.indices);
         }
     }
     ready[model.index_] = true;
@@ -76,6 +92,7 @@ bool Engine::handleEvent(const SDL_Event& event, FrameInput& input) {
     case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
         return false;
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+    case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
     case SDL_EVENT_WINDOW_RESTORED:
         render_->renderer.resize();
         break;
@@ -129,9 +146,11 @@ void Engine::sampleMovement(FrameInput& input) const {
 }
 
 bool Engine::render(const Scene& scene, FrameStats& stats, ImDrawData* overlay) {
+    const auto start = Clock::now();
     auto& draws = render_->draws;
     draws.clear();
-    for (const auto& instance : scene.instances) {
+    for (std::size_t object = 0; object < scene.instances.size(); ++object) {
+        const auto& instance = scene.instances[object];
         if (!instance.visible) {
             continue;
         }
@@ -148,32 +167,54 @@ bool Engine::render(const Scene& scene, FrameStats& stats, ImDrawData* overlay) 
             for (std::size_t channel = 0; channel < color.size(); ++channel) {
                 color[channel] *= instance.tint[channel];
             }
-            draws.push_back({*uploaded.handle, transform, color, material.shading});
-            stats.triangles += uploaded.triangles;
+            draws.push_back({*uploaded, transform, color, material.shading,
+                             render_->materials[part.material.index_], object});
         }
     }
-    stats.draws = draws.size();
-    return render_->renderer.draw(scene.camera, draws, scene.light, scene.localLights,
-                                  scene.atmosphere, overlay);
+    stats.cpuMs += elapsedMs(start);
+    RenderStats submitted;
+    const bool presented = render_->renderer.draw(scene.camera, draws, scene.light, scene.localLights,
+                                                   scene.atmosphere, overlay, &submitted);
+    stats.draws = submitted.draws;
+    stats.triangles = submitted.triangles;
+    stats.visibleParts = submitted.visibleParts;
+    stats.visibleObjects = submitted.visibleObjects;
+    stats.visibleMaterials = submitted.visibleMaterials;
+    stats.textureBytes = submitted.textureBytes;
+    stats.cpuMs += submitted.cpuMs;
+    stats.gpuMs = submitted.gpuMs;
+    return presented;
 }
 
 void Engine::run(Scene& scene, const std::function<void(Scene&, const FrameInput&)>& update,
                  const std::function<bool(const FrameStats&)>& onPresent,
-                 const std::function<void(float, bool, bool)>& drawOverlay) {
+                 const std::function<void(float, bool, bool, FrameControls&)>& drawOverlay) {
     FrameInput input{};
     bool panelOpen = false;
+    bool refreshDisplayOptions = true;
     auto* window = window_.native();
+    FrameControls controls;
     if (drawOverlay) {
+        const auto options = window_.displayOptions();
+        if (!options.windowed.empty()) {
+            window_.setDisplaySettings({WindowMode::Windowed, options.windowed.front()});
+        }
         render_->renderer.enableOverlay();
     }
     const auto processEvent = [&](const SDL_Event& event) {
         if (!drawOverlay) {
             return handleEvent(event, input);
         }
+        if (event.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
+            event.type == SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED ||
+            event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
+            refreshDisplayOptions = true;
+        }
         if (event.type == SDL_EVENT_KEY_DOWN && SDL_GetKeyboardFocus() == window &&
             event.key.scancode == SDL_SCANCODE_F1) {
             if (!event.key.repeat) {
                 panelOpen = !panelOpen;
+                refreshDisplayOptions = true;
             }
             return true;
         }
@@ -205,12 +246,12 @@ void Engine::run(Scene& scene, const std::function<void(Scene&, const FrameInput
         return running;
     };
 
-    using Clock = std::chrono::steady_clock;
     auto previousFrame = Clock::now();
     auto fpsStart = previousFrame;
     unsigned presentedFrames = 0;
     float fps = 0.0f;
     for (;;) {
+        const auto frameStart = Clock::now();
         SDL_Event event{};
         while (SDL_PollEvent(&event)) {
             if (!processEvent(event)) {
@@ -229,19 +270,33 @@ void Engine::run(Scene& scene, const std::function<void(Scene&, const FrameInput
                 sampleMovement(input);
             }
             if (update) {
+                // Relative mouse deltas are independent of window size and drawable resolution.
+                input.lookX *= controls.mouseSensitivity;
+                input.lookY *= controls.mouseSensitivity;
                 update(scene, input);
             }
             input = {};
+            double updateMs = elapsedMs(frameStart);
             ImDrawData* overlay = nullptr;
             if (drawOverlay) {
                 if (!render_->renderer.beginOverlayFrame()) {
                     continue;
                 }
-                drawOverlay(fps, panelOpen, captured);
+                const auto overlayStart = Clock::now();
+                if (panelOpen) {
+                    controls.display = window_.displaySettings();
+                    if (refreshDisplayOptions) {
+                        controls.displayOptions = window_.displayOptions();
+                        refreshDisplayOptions = false;
+                    }
+                }
+                drawOverlay(fps, panelOpen, captured, controls);
                 ImGui::Render();
                 overlay = ImGui::GetDrawData();
+                updateMs += elapsedMs(overlayStart);
             }
             FrameStats stats;
+            stats.cpuMs = updateMs;
             if (render(scene, stats, overlay)) {
                 if (drawOverlay) {
                     ++presentedFrames;
@@ -255,6 +310,23 @@ void Engine::run(Scene& scene, const std::function<void(Scene&, const FrameInput
                 }
                 if (onPresent && !onPresent(stats)) {
                     return;
+                }
+            }
+            if (controls.requestedDisplay) {
+                controls.displayError.clear();
+                if (!window_.setDisplaySettings(*controls.requestedDisplay)) {
+                    controls.displayError = SDL_GetError();
+                }
+                controls.requestedDisplay.reset();
+                refreshDisplayOptions = true;
+                render_->renderer.resize();
+            }
+            if (drawOverlay && controls.frameRateCap > 0) {
+                const auto frameDuration = std::chrono::nanoseconds(1'000'000'000 / controls.frameRateCap);
+                const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    frameStart + frameDuration - Clock::now());
+                if (remaining.count() > 0) {
+                    SDL_DelayPrecise(static_cast<Uint64>(remaining.count()));
                 }
             }
         } else {

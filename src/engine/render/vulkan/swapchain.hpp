@@ -12,7 +12,7 @@ struct SwapchainImage {
 
 class Swapchain {
 public:
-    Swapchain(const Context& context, const Window& window, VkSwapchainKHR previous);
+    Swapchain(const Context& context, const Window& window, VkSwapchainKHR previous, bool vsync);
     ~Swapchain();
 
     Swapchain(const Swapchain&) = delete;

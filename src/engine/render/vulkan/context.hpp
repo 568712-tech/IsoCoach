@@ -88,6 +88,7 @@ public:
     VkSurfaceKHR surface{};
     VkPhysicalDevice physicalDevice{};
     VkFormat depthFormat{};
+    bool textureCompressionBC{};
     VkDevice device{};
     QueueFamilies families{};
     VkQueue graphicsQueue{};

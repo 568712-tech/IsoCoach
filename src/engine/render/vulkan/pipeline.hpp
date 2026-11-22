@@ -16,7 +16,7 @@ static_assert(sizeof(DrawConstants) == 112);
 class ColorPipeline {
 public:
     ColorPipeline(const Context& context, VkFormat colorFormat, VkFormat depthFormat,
-                  VkDescriptorSetLayout sceneLayout);
+                  VkDescriptorSetLayout sceneLayout, VkDescriptorSetLayout materialLayout);
     ~ColorPipeline();
 
     ColorPipeline(const ColorPipeline&) = delete;

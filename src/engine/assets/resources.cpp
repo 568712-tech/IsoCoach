@@ -35,25 +35,51 @@ MeshResource Resources::add(MeshData mesh) {
 }
 
 TextureResource Resources::add(TextureData texture) {
-    constexpr std::size_t channels = 4;
-    const std::size_t width = texture.width;
-    const std::size_t height = texture.height;
-    if (width == 0 || height == 0 || width > std::numeric_limits<std::size_t>::max() / channels / height ||
-        texture.rgba8.size() != width * height * channels) {
-        throw std::invalid_argument("Texture dimensions and RGBA8 byte count disagree");
+    std::size_t width = texture.width;
+    std::size_t height = texture.height;
+    if (!width || !height || width > 4096 || height > 4096) {
+        throw std::invalid_argument("Texture dimensions must be in [1, 4096]");
+    }
+    if (texture.mips.empty()) {
+        if (texture.rgba8.size() != width * height * 4) {
+            throw std::invalid_argument("Texture dimensions and RGBA8 byte count disagree");
+        }
+    } else {
+        const bool compressed = !texture.mips.front().bc1.empty();
+        for (std::size_t i = 0; i < texture.mips.size(); ++i) {
+            const auto& level = texture.mips[i];
+            const auto blockBytes = ((width + 3) / 4) * ((height + 3) / 4) * 8;
+            if (level.rgba8.size() != width * height * 4 ||
+                level.bc1.size() != (compressed ? blockBytes : 0) ||
+                (width == 1 && height == 1 && i + 1 != texture.mips.size())) {
+                throw std::invalid_argument("Invalid texture mip chain");
+            }
+            width = std::max<std::size_t>(1, width / 2);
+            height = std::max<std::size_t>(1, height / 2);
+        }
     }
     textures_.push_back(std::move(texture));
     return {id_, textures_.size() - 1};
 }
 
 MaterialResource Resources::add(MaterialData material) {
-    if (std::ranges::any_of(material.baseColor, [](float value) {
-            return !std::isfinite(value) || value < 0.0f || value > 1.0f;
-        })) {
-        throw std::invalid_argument("Material base color must contain linear RGB factors in [0, 1]");
+    const auto unit = [](float value) { return value >= 0 && value <= 1; };
+    if (!std::ranges::all_of(material.baseColor, unit) ||
+        !std::ranges::all_of(material.emissive, unit) || !unit(material.metallic) ||
+        !unit(material.roughness) || !unit(material.occlusionStrength) ||
+        !std::isfinite(material.normalScale)) {
+        throw std::invalid_argument("Invalid material factors");
     }
-    if (material.baseColorTexture && get(*material.baseColorTexture).colorSpace != ColorSpace::Srgb) {
-        throw std::invalid_argument("A base-color texture must use sRGB encoding");
+    for (const auto& texture : {material.baseColorTexture, material.emissiveTexture}) {
+        if (texture && get(*texture).colorSpace != ColorSpace::Srgb) {
+            throw std::invalid_argument("Base-color and emissive textures must use sRGB encoding");
+        }
+    }
+    for (const auto& texture : {material.normalTexture, material.metallicRoughnessTexture,
+                                material.occlusionTexture}) {
+        if (texture && get(*texture).colorSpace != ColorSpace::Linear) {
+            throw std::invalid_argument("Normal, metallic-roughness and occlusion textures must use linear encoding");
+        }
     }
     materials_.push_back(std::move(material));
     return {id_, materials_.size() - 1};

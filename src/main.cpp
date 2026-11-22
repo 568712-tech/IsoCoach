@@ -11,17 +11,18 @@ int main(int argc, char** argv) {
     try {
         const bool reference = argc == 2 && std::string_view(argv[1]) == "--reference";
         const bool cube = argc == 2 && std::string_view(argv[1]) == "--cube";
-        if (argc != 1 && !reference && !cube) {
-            std::fprintf(stderr, "Usage: Diver [--cube | --reference]\n");
+        const bool benchmark = argc == 2 && std::string_view(argv[1]) == "--station-benchmark";
+        if (argc != 1 && !reference && !cube && !benchmark) {
+            std::fprintf(stderr, "Usage: Diver [--cube | --reference | --station-benchmark]\n");
             return 1;
         }
         if (cube || reference) {
             return diver::samples::runCubeDemo(reference) ? 0 : 1;
         }
-        diver::samples::runPumpStation();
-        return 0;
+        return diver::samples::runPumpStation(benchmark) ? 0 : 1;
     } catch (const std::exception& error) {
-        std::fprintf(stderr, "Diver: %s\n", error.what());
+        std::fprintf(stderr, "Diver: %s\n",
+            error.what());
         return 1;
     }
 }

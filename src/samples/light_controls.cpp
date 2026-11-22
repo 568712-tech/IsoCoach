@@ -1,16 +1,71 @@
 #include "samples/light_controls.hpp"
+#include "engine/engine.hpp"
 
 #include <imgui.h>
 
 #include <algorithm>
+#include <string>
 
 namespace diver::samples {
 namespace {
 
 constexpr const char* lightNames[]{"Port work light", "Starboard work light",
-                                   "Warning beacon", "Flashlight", "Overhead light"};
+                                   "Warning beacon", "Flashlight", "Ceiling lights"};
 static_assert(std::size(lightNames) == localLightCount + 1);
 constexpr ImVec4 accent{0.14f, 0.74f, 0.65f, 1.0f};
+
+std::string resolutionLabel(Resolution resolution) {
+    return std::to_string(resolution.width) + " x " + std::to_string(resolution.height);
+}
+
+void drawDisplayControls(FrameControls& controls) {
+    constexpr const char* modeNames[]{"Windowed", "Borderless fullscreen", "Exclusive fullscreen"};
+    const auto current = controls.display;
+    int mode = static_cast<int>(current.mode);
+    ImGui::TextUnformatted("Display mode");
+    ImGui::SetNextItemWidth(-1.0f);
+    if (ImGui::BeginCombo("##windowMode", modeNames[mode])) {
+        for (int index = 0; index < IM_ARRAYSIZE(modeNames); ++index) {
+            const auto option = static_cast<WindowMode>(index);
+            const bool exclusive = option == WindowMode::ExclusiveFullscreen;
+            if (ImGui::Selectable(modeNames[index], index == mode,
+                                  exclusive && controls.displayOptions.exclusive.empty()
+                                      ? ImGuiSelectableFlags_Disabled : ImGuiSelectableFlags_None) &&
+                index != mode) {
+                controls.requestedDisplay = DisplaySettings{
+                    option, exclusive ? controls.displayOptions.exclusive.back() : Resolution{}};
+            }
+        }
+        ImGui::EndCombo();
+    }
+
+    const bool borderless = current.mode == WindowMode::BorderlessFullscreen;
+    const auto& resolutions = current.mode == WindowMode::ExclusiveFullscreen
+        ? controls.displayOptions.exclusive : controls.displayOptions.windowed;
+    ImGui::TextUnformatted("Resolution");
+    ImGui::BeginDisabled(borderless || resolutions.empty());
+    ImGui::SetNextItemWidth(-1.0f);
+    const auto preview = resolutionLabel(current.resolution);
+    if (ImGui::BeginCombo("##resolution", preview.c_str())) {
+        for (const auto resolution : resolutions) {
+            const bool selected = resolution == current.resolution;
+            if (ImGui::Selectable(resolutionLabel(resolution).c_str(), selected) && !selected) {
+                controls.requestedDisplay = DisplaySettings{current.mode, resolution};
+            }
+            if (selected) {
+                ImGui::SetItemDefaultFocus();
+            }
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::EndDisabled();
+    if (borderless) {
+        ImGui::TextDisabled("Uses the desktop resolution");
+    }
+    if (!controls.displayError.empty()) {
+        ImGui::TextWrapped("Display change failed: %s", controls.displayError.c_str());
+    }
+}
 
 void styleOverlay() {
     auto& style = ImGui::GetStyle();
@@ -41,9 +96,72 @@ void styleOverlay() {
     colors[ImGuiCol_NavCursor] = accent;
 }
 
+bool drawLightColor(std::array<float, 3>& color) {
+    ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, {0.0f, 0.5f});
+    if (ImGui::Button("Edit color##lightColor", {-1.0f, 0.0f})) {
+        ImGui::OpenPopup("Light color");
+    }
+    ImGui::PopStyleVar();
+
+    const auto topLeft = ImGui::GetItemRectMin();
+    const auto bottomRight = ImGui::GetItemRectMax();
+    const float swatchWidth = std::min(48.0f, (bottomRight.x - topLeft.x) * 0.25f);
+    if (swatchWidth > 0.0f) {
+        ImGui::GetWindowDrawList()->AddRectFilled(
+            {bottomRight.x - swatchWidth, topLeft.y}, bottomRight,
+            ImGui::GetColorU32({color[0], color[1], color[2], 1.0f}),
+            ImGui::GetStyle().FrameRounding, ImDrawFlags_RoundCornersRight);
+    }
+
+    bool changed = false;
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+    if (ImGui::BeginPopup("Light color")) {
+        constexpr ImGuiColorEditFlags pickerFlags = ImGuiColorEditFlags_PickerHueBar |
+            ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoSidePreview |
+            ImGuiColorEditFlags_NoOptions | ImGuiColorEditFlags_NoSmallPreview;
+        const float width = std::min(220.0f, ImGui::GetMainViewport()->WorkSize.x * 0.75f);
+        ImGui::SetNextItemWidth(width);
+        changed |= ImGui::ColorPicker3("##picker", color.data(), pickerFlags);
+
+        ImGui::SetNextItemWidth(width);
+        changed |= ImGui::ColorEdit3("##hex", color.data(), ImGuiColorEditFlags_DisplayHex |
+            ImGuiColorEditFlags_NoOptions | ImGuiColorEditFlags_NoSmallPreview);
+
+        constexpr struct {
+            const char* name;
+            std::array<float, 3> color;
+        } presets[]{
+            {"Station teal", {0.14f, 0.74f, 0.65f}},
+            {"Work light blue", {0.54f, 0.81f, 1.0f}},
+            {"Safety amber", {1.0f, 0.60f, 0.23f}},
+            {"Beacon red", {1.0f, 0.16f, 0.075f}},
+            {"Inspection white", {0.90f, 0.96f, 1.0f}},
+        };
+        const float spacing = ImGui::GetStyle().ItemSpacing.x;
+        const float count = static_cast<float>(std::size(presets));
+        const float presetWidth = std::max(1.0f, (width - (count - 1.0f) * spacing) / count);
+        for (const auto& preset : presets) {
+            if (&preset != presets) {
+                ImGui::SameLine();
+            }
+            const auto [r, g, b] = preset.color;
+            if (ImGui::ColorButton(preset.name, {r, g, b, 1.0f},
+                                   ImGuiColorEditFlags_NoTooltip, {presetWidth, 22.0f})) {
+                color = preset.color;
+                changed = true;
+            }
+            ImGui::SetItemTooltip("%s", preset.name);
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar();
+    return changed;
 }
 
-void LightControls::draw(const Scene& scene, float fps, bool panelOpen, bool mouseCaptured) {
+}
+
+void LightControls::draw(const Scene& scene, float fps, bool panelOpen, bool mouseCaptured,
+                         FrameControls& controls) {
     if (!styleReady_) {
         styleOverlay();
         styleReady_ = true;
@@ -78,6 +196,24 @@ void LightControls::draw(const Scene& scene, float fps, bool panelOpen, bool mou
                 ImGui::EndTabItem();
             }
             if (ImGui::BeginTabItem("Controls")) {
+                ImGui::TextUnformatted("FPS cap");
+                constexpr int unlimited = 241;
+                int capSlider = controls.frameRateCap == 0 ? unlimited : controls.frameRateCap;
+                ImGui::SetNextItemWidth(-1.0f);
+                if (ImGui::SliderInt("##fpsCap", &capSlider, 30, unlimited,
+                                     capSlider == unlimited ? "Unlimited" : "%d FPS",
+                                     ImGuiSliderFlags_NoInput)) {
+                    controls.frameRateCap = capSlider == unlimited ? 0 : capSlider;
+                }
+                ImGui::SetItemTooltip("Limit rendering from 30 to 240 FPS, or choose Unlimited.");
+
+                ImGui::TextUnformatted("Mouse sensitivity");
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::SliderFloat("##mouseSensitivity", &controls.mouseSensitivity,
+                                   0.1f, 5.0f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+
+                drawDisplayControls(controls);
+                ImGui::Separator();
                 ImGui::TextUnformatted("WASD / Arrows   Move");
                 ImGui::TextUnformatted("Click scene     Capture mouse");
                 ImGui::TextUnformatted("Esc             Release mouse");
@@ -125,9 +261,7 @@ void LightControls::drawLighting(const Scene& scene) {
     ImGui::TextUnformatted("Color");
     auto color = settings.color.value_or(index == localLightCount ? scene.light.color
                                                                   : scene.localLights[index].color);
-    ImGui::SetNextItemWidth(-1.0f);
-    if (ImGui::ColorEdit3("##color", color.data(), ImGuiColorEditFlags_DisplayHex |
-                                                  ImGuiColorEditFlags_NoOptions)) {
+    if (drawLightColor(color)) {
         settings.color = color;
     }
 
@@ -139,7 +273,7 @@ void LightControls::drawLighting(const Scene& scene) {
 }
 
 void LightControls::apply(Scene& scene, const std::array<float, localLightCount>& fullPower,
-                          float overheadFullPower) const {
+                          float overheadFullPower, float overheadOutput) const {
     for (std::size_t index = 0; index < localLightCount; ++index) {
         auto& light = scene.localLights[index];
         const auto& settings = settings_[index];
@@ -153,7 +287,9 @@ void LightControls::apply(Scene& scene, const std::array<float, localLightCount>
     auto& light = scene.light;
     const auto& settings = settings_.back();
     light.color = settings.color.value_or(light.color);
-    if (settings.power != Power::Automatic) {
+    if (settings.power == Power::Automatic) {
+        light.intensity *= overheadOutput;
+    } else {
         light.intensity = settings.power == Power::On ? overheadFullPower : 0.0f;
     }
     light.intensity *= settings.intensityScale;
