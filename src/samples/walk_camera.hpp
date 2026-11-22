@@ -8,6 +8,23 @@
 
 namespace diver::samples {
 
+class WalkJump {
+public:
+    float update(const FrameInput& input) {
+        constexpr float duration = 1.0f;
+        constexpr float height = 1.2f;
+        if (!input.gameplayPaused) {
+            if (remaining_ == 0.0f && input.jumpPressed) remaining_ = duration;
+            remaining_ = std::max(0.0f, remaining_ - input.deltaSeconds);
+        }
+        const float phase = 1.0f - remaining_ / duration;
+        return 4.0f * height * phase * (1.0f - phase);
+    }
+
+private:
+    float remaining_{};
+};
+
 struct WalkCamera {
     float x = 3.16f;
     float y = 1.86f;

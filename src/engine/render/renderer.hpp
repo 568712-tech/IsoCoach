@@ -1,11 +1,13 @@
 #pragma once
 
+#include "engine/platform/window.hpp"
 #include "engine/scene/scene.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string>
 
 union SDL_Event;
 struct ImDrawData;
@@ -17,6 +19,7 @@ class Renderer;
 
 class MeshHandle {
     friend class Renderer;
+    friend class Engine;
 
     MeshHandle(uint64_t owner, std::size_t index) : owner_(owner), index_(index) {}
     uint64_t owner_;
@@ -43,6 +46,14 @@ struct RenderStats {
     std::optional<double> gpuMs;
     std::size_t shadowDraws{};
     std::optional<double> shadowGpuMs;
+    Resolution drawable;
+};
+
+struct UploadStats {
+    std::size_t bytes{};
+    std::size_t submissions{};
+    double transferMs{};
+    double materialMs{};
 };
 
 class Renderer {
@@ -58,6 +69,8 @@ public:
     std::size_t createTexture(const TextureData& texture);
     std::size_t createMaterial(const MaterialData& material,
                                const std::array<std::optional<std::size_t>, 5>& textures);
+    UploadStats uploadStats() const;
+    std::string deviceName() const;
     // Returns true when a frame was queued for presentation.
     bool draw(const Camera& camera, std::span<const MeshDraw> draws,
               const DirectionalLight& light = {},
@@ -70,6 +83,16 @@ public:
     bool beginOverlayFrame();
 
 private: 
+    friend class Engine;
+    void beginResourceUpload();
+    void finishResourceUpload();
+    void cancelResourceUpload() noexcept;
+    void destroyUnusedMaterial(std::size_t index) noexcept;
+    struct RetiredResources {
+        std::vector<std::size_t> meshes, materials, textures;
+    };
+    void retire(RetiredResources resources);
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

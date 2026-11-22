@@ -22,9 +22,9 @@ The repository currently has a compact structure:
 - `assets/source/`: the Blender-exported pump asset. `src/tools/cook.cpp` builds the cooked archive staged beside the application.
 - Dependencies fetched at configure time include SDL3, volk, and VMA; Vulkan headers and glslc are found on the host.
 
-The current renderer supports depth-tested static triangles, unlit and lit materials, one directional light, and up to five local lights. It culls mesh parts, batches shared mesh-and-material pairs, and reports CPU/GPU frame timing and texture residency. The sample registers or loads CPU resources, explicitly uploads its models, and submits model instances through a scene.
+The current renderer supports depth-tested static triangles, unlit and lit materials, one directional light, and up to six local lights. It culls mesh parts, batches shared mesh-and-material pairs, and reports CPU/GPU frame timing and texture residency. The station loads cooked models, uploads shared resources, and submits model instances through a scene.
 
-The remaining work includes target-scale performance acceptance, larger asset upload and release workflows, shadows, and the minimum game runtime.
+The demo opens in the original pump station room with its overview and deck views. It includes Pump Pulse, a material test scene, and an automated performance check. Hardware acceptance still requires a run on the minimum specification below.
 
 ## Guiding decisions
 
@@ -188,11 +188,11 @@ This is a target organization, not a requirement to move every file immediately.
 
 ### Scene and resource workflow
 
-Register mesh, material, texture, and model descriptions with `Resources::add`. A model contains one or more mesh and material pairs in a common local coordinate space. Descriptions are immutable, and handles and lookup references are stable for the life of their store. Handles are typed and validated against their owning store. Entries are append-only, so indices are never reused and generations are unnecessary. Resource registration, upload, and scene changes happen on the engine thread. CPU and GPU resources stay resident until engine shutdown.
+Register mesh, material, texture, and model descriptions with `Resources::add`. A model contains one or more mesh and material pairs in a common local coordinate space. Descriptions are immutable, and handles and lookup references are stable for the life of their store. Handles are typed and validated against their owning store. CPU entries are append-only, so indices are never reused and generations are unnecessary. Resource registration, upload, release, and scene changes happen on the engine thread.
 
-Call `Engine::upload(model)` after registering each model that will render. Upload is idempotent and shares GPU geometry, images, and material descriptors across models using the same CPU handles. Materials multiply linear vertex RGB by the material RGB factor, instance tint, and optional base-color sample. They support unlit, directional, and metallic-roughness shading.
+Call `Engine::upload(model)` after registering each model that will render. Upload is idempotent and shares GPU geometry, images, and material descriptors across models using the same CPU handles. Hide or remove a model's instances before calling `Engine::unload(model)`. CPU descriptions and handles stay valid for a later upload. Materials multiply linear vertex RGB by the material RGB factor, instance tint, and optional base-color sample. They support unlit, directional, and metallic-roughness shading.
 
-Populate a `Scene` with a camera, lights, and model instances. `Engine::run` samples input, invokes the optional update callback, then gathers the parts of each instance marked visible. The renderer culls part bounds, then batches by material and mesh. The optional presentation callback receives counts and timing after a queued presentation. The reference sample uses one cube model for two visible instances, one hidden instance, and one instance outside the frustum.
+Populate a `Scene` with a camera, lights, and model instances. A child instance can inherit an earlier instance's transform and visibility by setting its parent index. Keep those indices stable while the scene is loaded. `Engine::run` samples input, invokes the optional update callback, then gathers the parts of each visible instance. The renderer culls part bounds and batches by material and mesh. The optional presentation callback receives counts and timing after a queued presentation. The reference sample uses one cube model for two visible instances, one hidden instance, and one instance outside the frustum.
 
 ### Coordinate and color conventions
 
@@ -281,7 +281,7 @@ The cooker emits a versioned `.diver` file and adjacent `.manifest` with the inp
 
 The cooker uses the vendored stb_image and stb_dxt headers (MIT or public domain, revision `28d546d5eb77d4585506a20480f4de2e706dff4c`). The offline mip filter averages sRGB textures in linear light and renormalizes normal-map vectors. Opaque color and scalar maps use high-quality BC1 with an RGBA8 fallback. Normal maps use linear RGBA8 to preserve vector detail. The metallic-roughness map uses green for roughness and blue for metallic. Occlusion uses red and can share the same image as metallic-roughness. Emissive and base-color textures use sRGB. The cooker respects glTF filters and wrap modes, supports `--no-mips` and `--no-compression`, and rejects textures over `--max-dimension` or an aggregate `--budget-mib` that includes the RGBA8 fallback. The default limits are 4096 pixels per dimension and 512 MiB per archive. Vulkan checks BC support and actual resident allocation sizes, with the same 512 MiB limit across the renderer.
 
-The default station uses the same pump assembly in both pump positions. `assets/source/pump_station.gltf` contains the assembly and material swatches for the procedural station meshes. The station shares six sets of 1024 × 1024 base-color and normal maps with 512 × 512 packed occlusion, roughness, and metallic maps. The status, work, and warning lights share a 512 × 512 diffuser texture and use their existing per-instance light colors. Launch `Diver` for the station. V switches between overview and deck, E toggles power at the deck console, F toggles the flashlight, and F1 opens the controls. Tab opens Pump Pulse.
+The default station uses the same pump assembly in both pump positions. `assets/source/pump_station.gltf` contains the assembly and material swatches for the procedural station meshes. The station shares six sets of 1024 × 1024 base-color and normal maps with 512 × 512 packed occlusion, roughness, and metallic maps. The status, work, and warning lights share a 512 × 512 diffuser texture with per-instance light colors. Launch `Diver` for the playable station or `Diver --material-test` for the pump and six labeled surface swatches.
 
 ## Milestone 5: Scale scene submission and GPU resource binding
 
@@ -308,9 +308,11 @@ The default station uses the same pump assembly in both pump positions. `assets/
 
 ### Submission and benchmark progress
 
-Each fenced frame slot owns its scene UBO and a growable object SSBO. The forward pass uses one descriptor set per material, allocated in pools of 32, and reuses samplers with identical settings. The renderer tests mesh bounds against all six Vulkan clip planes, sorts surviving parts by material and mesh, and emits instanced draws for shared pairs. Texture and mesh uploads use a staging copy and an upload fence. Resources remain resident for the engine lifetime.
+Each fenced frame slot owns its scene UBO and a growable object SSBO. The forward pass uses one descriptor set per material, allocated in pools of 32, and reuses samplers with identical settings. The renderer tests mesh bounds against all six Vulkan clip planes, sorts surviving parts by material and mesh, and emits instanced draws for shared pairs. Each model upload batches its new mesh and texture transfers into one graphics submission. The upload fence protects its staging allocations and the renderer rolls back an unsuccessful transfer batch.
 
-Run `Diver --station-benchmark` in Release for a fixed 90-second, 1920 × 1080 FIFO route through the existing station. It skips 10 seconds and reports p95 queued-present interval, CPU work excluding wait/acquire/present, and GPU time via fenced timestamp queries. It reports peak visible object, part, material, draw, and texture-allocation counts. Use the display refresh rate in the startup log to interpret the present interval. The route covers the overview, deck, and both pumps. Milestone 5 acceptance still requires the full target-scale scene on the minimum GPU and CPU. Batched large-asset uploads and deferred asset release remain open.
+Unloading a model preserves meshes, textures, and material descriptors shared by other uploaded models. Unshared GPU resources and their descriptor slots are reclaimed when the latest referencing graphics frame fence is ready. The station keeps its compact level resident during play. Streaming, mesh LODs, and GPU-driven drawing remain candidates for larger content.
+
+The fixed 90-second station benchmark moves through the original pump room and passes close to both pumps. The benchmark adds repeated wall fixtures to exercise culling, instancing, and material changes. See Milestone 8 for the command and recorded acceptance thresholds. Minimum-spec GPU and CPU acceptance is still pending.
 
 ### Recorded verification
 
@@ -370,6 +372,14 @@ Avoid implementing a general scripting language, editor, or plugin framework bef
 
 **Completion criteria:** A small game loop can load a scene, accept player input, update gameplay, render, and shut down cleanly.
 
+### Station demo controls
+
+Launch `Diver` to start in the original station overview. **V** switches to the deck, **E** toggles power near the deck console, and **F** toggles the flashlight. Move with **WASD** or the arrow keys and click the scene to look around. Tap **Space** to jump on the deck or during Pump Pulse. **Tab** switches between the demo and Pump Pulse and preserves your position in each.
+
+Press **C** or choose **Play room cinematic** in the **F1** menu for a 23-second tour. Press **Esc** or **C** to skip. Playback returns you to your previous view.
+
+On Windows, the demo reads an optional `controls.cfg` from `%APPDATA%\Diver\Pump Station\`. Set `DIVER_STATION_DATA` to use a separate directory. Use one action and SDL key name per line, such as `interact Q`. Available actions are `forward`, `back`, `left`, `right`, `rise`, `descend`, `interact`, `flashlight`, `view`, `minigame`, `restart`, `start`, `jump`, and `cinematic`. A configured key replaces that action's default keys.
+
 ### Pump Pulse minigame
 
 Press **Tab** in the station demo to enter Pump Pulse. Select Easy, Standard, or Hard in the menu, or use **1**, **2**, or **3**. Standard is selected by default. Click **Start calibration** or press **Space** to capture the mouse and begin. Use **WASD** or the arrow keys to walk around the room. Follow the HUD and the highlighted floor ring to the active pump zone. Travel between pumps is untimed. Press **E** inside the ring to start a pulse.
@@ -392,6 +402,29 @@ Clear rounds 1–3 at the right pedestal and rounds 4–6 at the left. Press **E
 8. Reassess budgets when the target game or minimum hardware changes.
 
 **Completion criteria:** A change in rendering quality, content size, or performance is visible in repeatable measurements.
+
+### Content and performance checks
+
+Build using the Debug and Release presets in Milestone 1. The normal build runs the asset cooker when the source model, textures, or cooker changes. It enforces a 4096-pixel dimension limit and a 512 MiB fallback texture budget. The cooked archive and its manifest are staged beside the executable in `assets/`.
+
+- Run `Diver --reference` for the primitive smoke test. It checks culling, batching, object counts, and frame cadence.
+- Run `Diver --material-test` to inspect the imported pump and six surface swatches under fixed lighting. **F1 → Lighting → Render view** exposes normals, roughness, depth, and shadow visibility.
+- Run `Diver --station-benchmark --check-budgets` in Release, keeping the drawable visible at 1920 × 1080. The benchmark skips the first 10 seconds of a fixed 90-second FIFO route. It returns a nonzero exit code if the drawable changes, the run is interrupted, or the measured budgets fail. Run on the Milestone 0 hardware with a 60 Hz display for acceptance.
+- The budget check requires p95 interval, CPU work, and GPU work at or below 16.92, 6, and 12 ms respectively. It also requires 120–250 peak visible objects, 20–32 peak visible materials, at most 96 forward draws, at most 512 MiB of resident textures, and a measured shadow pass.
+- **F1 → Performance** shows live device, drawable, timings, draw and visibility counts, texture residency, scene-load time, and first-present time. Startup logs also report upload bytes, transfer submissions, effective staging throughput, and material binding time.
+
+### Verification through Milestone 8
+
+| Milestones | Verified locally |
+| --- | --- |
+| 0–2 | Built Ninja and Visual Studio 2022 in Debug and Release. The synchronization-validated 1080p reference rendered 3 visible parts and 32 triangles in 2 draws. The latest Debug reference reported a 4.321 ms p95 present interval at 240 Hz. Stable resource handles and transform checks passed. |
+| 3–4 | All four builds produced identical station archives and manifests. The cooker checks covered deterministic output, malformed input, transformed geometry, missing attributes, and texture limits. All 2,188 pump triangles retained their positions and winding, and all 22 texture sources resolved at their intended sizes. |
+| 5–6 | Synchronization validation passed for batching, failed-upload rollback, shared resource ownership, deferred release, and re-upload. The expanded station benchmark exercised instancing, culling, and the flashlight shadow pass. |
+| 7–8 | Pump Pulse cleared all six quotas in a timed input check. Desktop captures verified a jump on the deck and in Pump Pulse in the restored room. The material scene and performance panel rendered, and resize, minimize, restore, and shutdown passed under validation. |
+
+The restored room passed the 1920 × 1080 Release budget check on the Core Ultra 9 275HX and RTX 5060 Laptop GPU at 240 Hz. The p95 present interval was 8.014 ms, CPU work was 0.161 ms, GPU work was 0.869 ms, and shadow GPU work was 0.035 ms. Peaks were 147 visible objects, 23 materials, 38 forward draws, and 41,292,288 resident texture bytes.
+
+Minimum-spec acceptance on the GTX 1660 and Ryzen 5 3600 remains open. The repository also has no explicit license declaration for the station source model and textures.
 
 ## Suggested first vertical slice
 

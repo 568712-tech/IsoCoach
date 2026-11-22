@@ -5,6 +5,11 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 
+#if defined(_WIN32)
+#include <windows.h>
+#include <vulkan/vulkan_win32.h>
+#endif
+
 #include <algorithm>
 #include <cstring>
 
@@ -157,6 +162,18 @@ Context::Context(const Window& window) : Context() {
     auto instanceInfo = info<VkInstanceCreateInfo>(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
     instanceInfo.pApplicationInfo = &application;
 
+#if DIVER_ENABLE_VALIDATION || defined(_WIN32)
+    const auto availableExtensions = enumerate<VkExtensionProperties>(
+        [](auto* count, auto* data) {
+            return vkEnumerateInstanceExtensionProperties(nullptr, count, data);
+        }, "Enumerate instance extensions");
+#endif
+#if defined(_WIN32)
+    const bool surfaceCapabilities2 = hasExtension(availableExtensions,
+        VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+    if (surfaceCapabilities2) extensions.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+#endif
+
 #if DIVER_ENABLE_VALIDATION
     const auto layers = enumerate<VkLayerProperties>(vkEnumerateInstanceLayerProperties,
                                                       "Enumerate instance layers");
@@ -170,10 +187,6 @@ Context::Context(const Window& window) : Context() {
     }
     instanceInfo.enabledLayerCount = 1;
     instanceInfo.ppEnabledLayerNames = &validationLayer;
-    const auto availableExtensions = enumerate<VkExtensionProperties>(
-        [](auto* count, auto* data) {
-            return vkEnumerateInstanceExtensionProperties(nullptr, count, data);
-        }, "Enumerate instance extensions");
     if (!hasExtension(availableExtensions, VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
         throw std::runtime_error("Debug requires VK_EXT_debug_utils. Update the Vulkan loader and SDK.");
     }
@@ -260,15 +273,26 @@ Context::Context(const Window& window) : Context() {
     vkGetPhysicalDeviceFeatures(physicalDevice, &supported);
     VkPhysicalDeviceFeatures enabled{};
     enabled.textureCompressionBC = supported.textureCompressionBC;
+    enabled.samplerAnisotropy = supported.samplerAnisotropy;
+    enabled.sampleRateShading = supported.sampleRateShading;
     textureCompressionBC = enabled.textureCompressionBC == VK_TRUE;
-    const char* swapchainExtension = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    sampleRateShading = enabled.sampleRateShading == VK_TRUE;
+    if (enabled.samplerAnisotropy) {
+        textureAnisotropy = std::min(8.0f, chosenProperties.limits.maxSamplerAnisotropy);
+    }
+    std::vector<const char*> deviceExtensionNames{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+#if defined(_WIN32)
+    fullScreenExclusiveControl = surfaceCapabilities2 &&
+        hasExtension(deviceExtensions(physicalDevice), VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
+    if (fullScreenExclusiveControl) deviceExtensionNames.push_back(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
+#endif
     auto deviceInfo = info<VkDeviceCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
     deviceInfo.pNext = &features;
     deviceInfo.pEnabledFeatures = &enabled;
     deviceInfo.queueCreateInfoCount = families.graphics == families.present ? 1 : 2;
     deviceInfo.pQueueCreateInfos = queues;
-    deviceInfo.enabledExtensionCount = 1;
-    deviceInfo.ppEnabledExtensionNames = &swapchainExtension;
+    deviceInfo.enabledExtensionCount = static_cast<uint32_t>(deviceExtensionNames.size());
+    deviceInfo.ppEnabledExtensionNames = deviceExtensionNames.data();
 
     check(vkCreateDevice(physicalDevice, &deviceInfo, nullptr, &device), "Create Vulkan device");
     volkLoadDeviceTable(&vk, device);

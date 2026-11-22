@@ -18,6 +18,15 @@ constexpr uint32_t fragmentCode[] = {
 constexpr uint32_t shadowCode[] = {
 #include "shadow.vert.spv.inc"
 };
+constexpr uint32_t fullscreenCode[] = {
+#include "fullscreen.vert.spv.inc"
+};
+constexpr uint32_t bloomCode[] = {
+#include "bloom.frag.spv.inc"
+};
+constexpr uint32_t compositeCode[] = {
+#include "composite.frag.spv.inc"
+};
 
 class ShaderModule {
 public:
@@ -56,7 +65,8 @@ private:
 }
 
 ScenePipeline::ScenePipeline(const Context& context, VkFormat colorFormat, VkFormat depthFormat,
-                             VkDescriptorSetLayout sceneLayout, VkDescriptorSetLayout materialLayout)
+                             VkDescriptorSetLayout sceneLayout, VkDescriptorSetLayout materialLayout,
+                             VkSampleCountFlagBits sampleCount)
     : ScenePipeline(context) {
     const bool shadow = colorFormat == VK_FORMAT_UNDEFINED;
     const char* label = shadow ? "Spotlight shadow pipeline" : "Opaque forward pipeline";
@@ -100,12 +110,14 @@ ScenePipeline::ScenePipeline(const Context& context, VkFormat colorFormat, VkFor
     raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     raster.lineWidth = 1.0f;
     raster.depthBiasEnable = shadow;
-    raster.depthBiasConstantFactor = 1.25f;
-    raster.depthBiasSlopeFactor = 1.5f;
+    raster.depthBiasConstantFactor = 1.0f;
+    raster.depthBiasSlopeFactor = 1.25f;
 
     auto samples = info<VkPipelineMultisampleStateCreateInfo>(
         VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
-    samples.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    samples.rasterizationSamples = sampleCount;
+    samples.sampleShadingEnable = !shadow && sampleCount != VK_SAMPLE_COUNT_1_BIT && context.sampleRateShading;
+    samples.minSampleShading = 0.5f;
 
     auto depth = info<VkPipelineDepthStencilStateCreateInfo>(
         VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO);
@@ -159,6 +171,74 @@ ScenePipeline::ScenePipeline(const Context& context, VkFormat colorFormat, VkFor
 }
 
 ScenePipeline::~ScenePipeline() {
+    context_.vk.vkDestroyPipeline(context_.device, handle, nullptr);
+    context_.vk.vkDestroyPipelineLayout(context_.device, layout_, nullptr);
+}
+
+ScreenPipeline::ScreenPipeline(const Context& context, ScreenPass pass, VkFormat format,
+                               VkDescriptorSetLayout descriptors, uint32_t constantBytes)
+    : ScreenPipeline(context) {
+    const bool bloom = pass == ScreenPass::Bloom;
+    const char* label = bloom ? "HDR bloom pipeline" : "Scene composite pipeline";
+    const ShaderModule vertex(context, fullscreenCode, "src/shaders/fullscreen.vert");
+    const ShaderModule fragment(context, bloom ? std::span<const uint32_t>(bloomCode) : compositeCode,
+                                bloom ? "src/shaders/bloom.frag" : "src/shaders/composite.frag");
+    const VkPipelineShaderStageCreateInfo stages[]{vertex.stage(VK_SHADER_STAGE_VERTEX_BIT),
+                                                   fragment.stage(VK_SHADER_STAGE_FRAGMENT_BIT)};
+    const auto vertexInput = info<VkPipelineVertexInputStateCreateInfo>(
+        VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
+    auto assembly = info<VkPipelineInputAssemblyStateCreateInfo>(
+        VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO);
+    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    auto viewport = info<VkPipelineViewportStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO);
+    viewport.viewportCount = viewport.scissorCount = 1;
+    auto raster = info<VkPipelineRasterizationStateCreateInfo>(
+        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO);
+    raster.polygonMode = VK_POLYGON_MODE_FILL;
+    raster.lineWidth = 1.0f;
+    auto samples = info<VkPipelineMultisampleStateCreateInfo>(
+        VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
+    samples.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState attachment{};
+    attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    auto blend = info<VkPipelineColorBlendStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO);
+    blend.attachmentCount = 1;
+    blend.pAttachments = &attachment;
+    const VkDynamicState states[]{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    auto dynamic = info<VkPipelineDynamicStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO);
+    dynamic.dynamicStateCount = static_cast<uint32_t>(std::size(states));
+    dynamic.pDynamicStates = states;
+
+    const VkPushConstantRange constants{VK_SHADER_STAGE_FRAGMENT_BIT, 0, constantBytes};
+    auto layoutInfo = info<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
+    layoutInfo.setLayoutCount = 1;
+    layoutInfo.pSetLayouts = &descriptors;
+    layoutInfo.pushConstantRangeCount = 1;
+    layoutInfo.pPushConstantRanges = &constants;
+    check(context.vk.vkCreatePipelineLayout(context.device, &layoutInfo, nullptr, &layout_),
+          "Create fullscreen pipeline layout");
+
+    auto rendering = info<VkPipelineRenderingCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO);
+    rendering.colorAttachmentCount = 1;
+    rendering.pColorAttachmentFormats = &format;
+    auto create = info<VkGraphicsPipelineCreateInfo>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
+    create.pNext = &rendering;
+    create.stageCount = static_cast<uint32_t>(std::size(stages));
+    create.pStages = stages;
+    create.pVertexInputState = &vertexInput;
+    create.pInputAssemblyState = &assembly;
+    create.pViewportState = &viewport;
+    create.pRasterizationState = &raster;
+    create.pMultisampleState = &samples;
+    create.pColorBlendState = &blend;
+    create.pDynamicState = &dynamic;
+    create.layout = layout_;
+    check(context.vk.vkCreateGraphicsPipelines(context.device, VK_NULL_HANDLE, 1, &create, nullptr, &handle), label);
+    context.name(VK_OBJECT_TYPE_PIPELINE, handle, label);
+}
+
+ScreenPipeline::~ScreenPipeline() {
     context_.vk.vkDestroyPipeline(context_.device, handle, nullptr);
     context_.vk.vkDestroyPipelineLayout(context_.device, layout_, nullptr);
 }

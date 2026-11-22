@@ -169,6 +169,7 @@ add_library(DiverEngine STATIC
     src/engine/engine.cpp
     src/engine/engine.hpp
     src/engine/math/mat4.hpp
+    src/engine/platform/tone_player.cpp
     src/engine/platform/window.cpp
     src/engine/platform/window.hpp
     src/engine/render/renderer.hpp
@@ -260,7 +261,7 @@ file(GLOB DIVER_STATION_TEXTURES CONFIGURE_DEPENDS
 add_custom_command(
     OUTPUT "${DIVER_STATION_COOKED}" "${DIVER_STATION_COOKED}.manifest"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/assets/$<CONFIG>"
-    COMMAND DiverCook "${DIVER_STATION_SOURCE}" "${DIVER_STATION_COOKED}"
+    COMMAND DiverCook "${DIVER_STATION_SOURCE}" "${DIVER_STATION_COOKED}" --max-dimension=4096 --budget-mib=512 --no-compression
     DEPENDS DiverCook "${DIVER_STATION_SOURCE}" "${CMAKE_CURRENT_SOURCE_DIR}/assets/source/pump_station.bin"
         ${DIVER_STATION_TEXTURES}
     COMMENT "Cooking the pumping station asset"
@@ -270,6 +271,8 @@ add_custom_target(DiverAssets
     COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:Diver>/assets"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${DIVER_STATION_COOKED}"
         "$<TARGET_FILE_DIR:Diver>/assets/pump_station.diver"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${DIVER_STATION_COOKED}.manifest"
+        "$<TARGET_FILE_DIR:Diver>/assets/pump_station.diver.manifest"
     DEPENDS "${DIVER_STATION_COOKED}" "${DIVER_STATION_COOKED}.manifest"
     VERBATIM
 )

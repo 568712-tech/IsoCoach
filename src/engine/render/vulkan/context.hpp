@@ -89,6 +89,9 @@ public:
     VkPhysicalDevice physicalDevice{};
     VkFormat depthFormat{};
     bool textureCompressionBC{};
+    bool sampleRateShading{};
+    bool fullScreenExclusiveControl{};
+    float textureAnisotropy = 1.0f;
     VkDevice device{};
     QueueFamilies families{};
     VkQueue graphicsQueue{};

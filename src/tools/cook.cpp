@@ -100,7 +100,7 @@ uint8_t encoded(float x, bool srgb) {
 }
 
 std::vector<uint8_t> downsample(const std::vector<uint8_t>& rgba, uint32_t width, uint32_t height,
-                                bool srgb, bool normal) {
+                                bool srgb) {
     const auto w = std::max(1u, width/2), h = std::max(1u, height/2);
     std::vector<uint8_t> result(w*h*4);
     for (uint32_t y = 0; y < h; ++y) {
@@ -116,10 +116,6 @@ std::vector<uint8_t> downsample(const std::vector<uint8_t>& rgba, uint32_t width
                 }
             }
             for (auto& value : sum) value /= static_cast<float>(count);
-            if (normal) {
-                const auto n = unit(sub(scale(xyz(sum), 2), {1,1,1}), {0,0,1});
-                for (unsigned c = 0; c < 3; ++c) sum[c] = n[c] * 0.5f + 0.5f;
-            }
             for (unsigned c = 0; c < 4; ++c) {
                 result[4*(y*w+x)+c] = encoded(sum[c], srgb && c < 3);
             }
@@ -288,7 +284,8 @@ struct Cook {
             }
             const bool done = !mips || (width == 1 && height == 1);
             if (!done) {
-                level.rgba8 = downsample(rgba, width, height, map == Map::Color, map == Map::Normal);
+                // Keep the length of averaged normals so the shader can filter subpixel specular detail.
+                level.rgba8 = downsample(rgba, width, height, map == Map::Color);
             }
             level.rgba8.swap(rgba);
             result.mips.push_back(std::move(level));

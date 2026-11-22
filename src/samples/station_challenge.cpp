@@ -54,11 +54,6 @@ void drawMeter(float fraction, ImVec4 color, float height, int segments = 1) {
 
 }
 
-StationChallenge::~StationChallenge() {
-    if (audio_) SDL_DestroyAudioStream(audio_);
-    if (audioInitialized_) SDL_QuitSubSystem(SDL_INIT_AUDIO);
-}
-
 void StationChallenge::start(Retry reason) {
     phase_ = Phase::Rest;
     retry_ = reason;
@@ -68,7 +63,7 @@ void StationChallenge::start(Retry reason) {
     for (auto& button : roundButtons_) {
         button = SDL_rand(2) == 0 ? MouseAction::Primary : MouseAction::Secondary;
     }
-    playTone(reason == Retry::None ? 294.0f : 160.0f, 0.12f);
+    audio_.play(reason == Retry::None ? 294.0f : 160.0f, 0.12f);
 }
 
 PulseZone StationChallenge::pulseZone() const {
@@ -88,7 +83,7 @@ void StationChallenge::startBurst() {
     retry_ = Retry::None;
     clicks_ = 0;
     timeLeft_ = difficulties[difficulty_].pulseSeconds;
-    playTone(pulseButton() == MouseAction::Primary ? 523.25f : 659.25f, 0.065f);
+    audio_.play(pulseButton() == MouseAction::Primary ? 523.25f : 659.25f, 0.065f);
 }
 
 void StationChallenge::advance(double seconds) {
@@ -125,8 +120,8 @@ void StationChallenge::press(MouseAction button) {
     best = std::max(best, round_);
     if (round_ == roundCount) {
         phase_ = Phase::Complete;
-        playTone(659.25f, 0.09f);
-        playTone(880.0f, 0.22f);
+        audio_.play(659.25f, 0.09f);
+        audio_.play(880.0f, 0.22f);
         return;
     }
     if (round_ == roundsPerPedestal) {
@@ -135,13 +130,13 @@ void StationChallenge::press(MouseAction button) {
         phase_ = Phase::Countdown;
         timeLeft_ = difficulties[difficulty_].countdownSeconds;
     }
-    playTone(349.23f, 0.06f);
+    audio_.play(349.23f, 0.06f);
 }
 
 void StationChallenge::retryPulse(Retry reason) {
     phase_ = Phase::Rest;
     retry_ = reason;
-    playTone(160.0f, 0.16f);
+    audio_.play(160.0f, 0.16f);
 }
 
 void StationChallenge::update(const FrameInput& input, const WalkCamera& camera) {
@@ -217,35 +212,7 @@ std::array<float, 3> StationChallenge::lampTint(PulseZone zone) const {
     return {1.0f, 0.40f, 0.04f};
 }
 
-void StationChallenge::playTone(float frequency, float seconds) {
-    constexpr int sampleRate = 48000;
-    if (!audioAttempted_) {
-        audioAttempted_ = true;
-        const SDL_AudioSpec format{SDL_AUDIO_F32, 1, sampleRate};
-        audioInitialized_ = SDL_InitSubSystem(SDL_INIT_AUDIO);
-        if (audioInitialized_) {
-            audio_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &format, nullptr, nullptr);
-            if (audio_ && !SDL_ResumeAudioStreamDevice(audio_)) {
-                SDL_DestroyAudioStream(audio_);
-                audio_ = nullptr;
-            }
-        }
-        if (!audio_) SDL_Log("Station audio unavailable: %s", SDL_GetError());
-    }
-    if (!audio_) return;
-
-    const auto count = static_cast<std::size_t>(seconds * sampleRate);
-    std::vector<float> samples(count);
-    for (std::size_t i = 0; i < count; ++i) {
-        const float t = static_cast<float>(i) / sampleRate;
-        const float envelope = std::clamp(std::min(t, seconds - t) * 90.0f, 0.0f, 1.0f);
-        const float phase = 2.0f * std::numbers::pi_v<float> * frequency * t;
-        samples[i] = 0.15f * envelope * (std::sin(phase) + 0.18f * std::sin(2.0f * phase));
-    }
-    SDL_PutAudioStreamData(audio_, samples.data(), static_cast<int>(samples.size() * sizeof(float)));
-}
-
-void StationChallenge::drawDifficulty() {
+void StationChallenge::drawDifficulty(const Engine& engine) {
     ImGui::TextDisabled("DIFFICULTY");
     ImGui::PushStyleColor(ImGuiCol_Header, ImVec4{0.09f, 0.24f, 0.23f, 1.0f});
     ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4{0.12f, 0.31f, 0.29f, 1.0f});
@@ -270,10 +237,10 @@ void StationChallenge::drawDifficulty() {
                        difficulty.pulseSeconds, difficulty.countdownSeconds);
     if (ImGui::Button("Start calibration")) playRequested_ = true;
     ImGui::SameLine();
-    ImGui::TextDisabled("Space");
+    ImGui::TextDisabled("%s", engine.bindingName(InputAction::Start).c_str());
 }
 
-void StationChallenge::drawPanel(const WalkCamera& camera, bool menuOpen, bool mouseCaptured) {
+void StationChallenge::drawPanel(const WalkCamera& camera, bool menuOpen, bool mouseCaptured, const Engine& engine) {
     const auto& difficulty = difficulties[difficulty_];
     ImGui::TextColored(teal, "PUMP PULSE");
     ImGui::SameLine();
@@ -281,14 +248,14 @@ void StationChallenge::drawPanel(const WalkCamera& camera, bool menuOpen, bool m
     ImGui::Separator();
 
     if (phase_ == Phase::Ready) {
-        drawDifficulty();
-        ImGui::TextWrapped("WASD / Arrows to move. Enter each marked pump zone and press E.");
+        drawDifficulty(engine);
+        ImGui::TextWrapped("Walk into the marked pump zone and press %s.", engine.bindingName(InputAction::Interact).c_str());
         ImGui::TextWrapped("Clear three rounds at the right pedestal, then three at the left.");
         ImGui::TextWrapped("The mouse-button cue appears when each pulse starts. Click only during the pulse.");
     } else if (phase_ == Phase::Complete) {
         ImGui::TextColored(teal, "Pumps synchronized");
         ImGui::Text("%zu rounds cleared   %.1f CPS fastest pulse", roundCount, peakCps_);
-        drawDifficulty();
+        drawDifficulty(engine);
     } else {
         const auto zone = pulseZone();
         const int quota = pulseQuota();
@@ -315,7 +282,7 @@ void StationChallenge::drawPanel(const WalkCamera& camera, bool menuOpen, bool m
             }
             const float distance = zoneDistance(camera, zone);
             if (distance <= zoneRadius) {
-                ImGui::TextColored(teal, "E  Start pulse");
+                ImGui::TextColored(teal, "%s  Start pulse", engine.bindingName(InputAction::Interact).c_str());
             } else {
                 const auto center = zoneCenter(zone);
                 const float bearing = std::atan2(center[0] - camera.x, camera.z - center[2]);
@@ -330,7 +297,7 @@ void StationChallenge::drawPanel(const WalkCamera& camera, bool menuOpen, bool m
     else if (!mouseCaptured && !selectionMenuOpen()) ImGui::TextColored(amber, "Click to capture the mouse.");
 }
 
-void StationChallenge::drawHud(const WalkCamera& camera, bool menuOpen, bool mouseCaptured) {
+void StationChallenge::drawHud(const WalkCamera& camera, bool menuOpen, bool mouseCaptured, const Engine& engine) {
     const auto& viewport = *ImGui::GetMainViewport();
     const float width = std::min(475.0f, viewport.WorkSize.x - 28.0f);
     if (width < 100.0f) return;
@@ -346,7 +313,7 @@ void StationChallenge::drawHud(const WalkCamera& camera, bool menuOpen, bool mou
     if (!selectionMenuOpen() || menuOpen) flags |= ImGuiWindowFlags_NoInputs;
     if (ImGui::Begin("Pump Pulse HUD", nullptr, flags)) {
         ImGui::PushTextWrapPos(0);
-        drawPanel(camera, menuOpen, mouseCaptured);
+        drawPanel(camera, menuOpen, mouseCaptured, engine);
         ImGui::PopTextWrapPos();
     }
     ImGui::End();

@@ -1,12 +1,11 @@
 #pragma once
 
 #include "engine/engine.hpp"
+#include "engine/platform/tone_player.hpp"
 
 #include <array>
 #include <cstddef>
 #include <optional>
-
-struct SDL_AudioStream;
 
 namespace diver::samples {
 
@@ -16,12 +15,11 @@ enum class PulseZone { Left, Right };
 class StationChallenge {
 public:
     StationChallenge() = default;
-    ~StationChallenge();
     StationChallenge(const StationChallenge&) = delete;
     StationChallenge& operator=(const StationChallenge&) = delete;
 
     void update(const FrameInput& input, const WalkCamera& camera);
-    void drawHud(const WalkCamera& camera, bool menuOpen, bool mouseCaptured);
+    void drawHud(const WalkCamera& camera, bool menuOpen, bool mouseCaptured, const Engine& engine);
 
     bool active() const { return active_; }
     bool selectionMenuOpen() const;
@@ -59,13 +57,10 @@ private:
     void advance(double seconds);
     void press(MouseAction button);
     void retryPulse(Retry reason);
-    void playTone(float frequency, float seconds);
-    void drawDifficulty();
-    void drawPanel(const WalkCamera& camera, bool menuOpen, bool mouseCaptured);
+    void drawDifficulty(const Engine& engine);
+    void drawPanel(const WalkCamera& camera, bool menuOpen, bool mouseCaptured, const Engine& engine);
 
-    SDL_AudioStream* audio_{};
-    bool audioAttempted_{};
-    bool audioInitialized_{};
+    TonePlayer audio_;
     bool active_{};
     bool playRequested_{};
     Phase phase_{Phase::Ready};

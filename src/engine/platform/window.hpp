@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -41,6 +42,14 @@ public:
     bool drawable() const;
 
 private:
+#if defined(_WIN32)
+    struct WindowedPlacement {
+        int x{}, y{}, width{}, height{};
+        bool maximized{};
+    };
+    bool leaveBorderless();
+    std::optional<WindowedPlacement> borderlessRestore_;
+#endif
     SDL_Window* window_;
 };
 

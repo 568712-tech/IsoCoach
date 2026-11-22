@@ -160,8 +160,8 @@ bool drawLightColor(std::array<float, 3>& color) {
 
 }
 
-void LightControls::draw(const Scene& scene, float fps, bool panelOpen, bool mouseCaptured,
-                         FrameControls& controls) {
+bool LightControls::draw(const Scene& scene, float fps, bool panelOpen, bool mouseCaptured,
+                         FrameControls& controls, const Engine& engine, bool offerCinematic) {
     if (!styleReady_) {
         styleOverlay();
         styleReady_ = true;
@@ -171,11 +171,12 @@ void LightControls::draw(const Scene& scene, float fps, bool panelOpen, bool mou
     constexpr float margin = 14.0f;
     constexpr ImGuiWindowFlags fixed = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove |
         ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings;
-    const float width = std::min(320.0f, viewport.WorkSize.x - 2.0f * margin);
+    const float width = std::min(360.0f, viewport.WorkSize.x - 2.0f * margin);
     const float height = viewport.WorkSize.y - 2.0f * margin;
     if (width < 1.0f || height < 1.0f) {
-        return;
+        return false;
     }
+    bool playCinematic = false;
     ImGui::SetNextWindowPos({viewport.WorkPos.x + margin, viewport.WorkPos.y + margin});
     ImGui::SetNextWindowSizeConstraints({panelOpen ? width : 0.0f, 0.0f}, {width, height});
     const auto inputFlags = panelOpen && !mouseCaptured ? ImGuiWindowFlags_None : ImGuiWindowFlags_NoInputs;
@@ -190,9 +191,14 @@ void LightControls::draw(const Scene& scene, float fps, bool panelOpen, bool mou
         if (panelOpen && mouseCaptured) {
             ImGui::TextDisabled("Esc  Use menu cursor");
         }
+        if (panelOpen && offerCinematic) {
+            playCinematic = ImGui::Button("Play room cinematic", {-1.0f, 0.0f});
+            ImGui::SetItemTooltip("Start or skip with %s.", engine.bindingName(InputAction::Cinematic).c_str());
+        }
         if (panelOpen && ImGui::BeginTabBar("Station settings")) {
             if (ImGui::BeginTabItem("Lighting")) {
-                constexpr const char* views[]{"Shaded", "Normals", "Roughness", "Camera depth", "Shadow visibility"};
+                constexpr const char* views[]{"Shaded", "Normals", "Roughness", "Camera depth", "Shadow visibility",
+                                              "Ambient occlusion"};
                 ImGui::TextUnformatted("Render view");
                 ImGui::SetNextItemWidth(-1.0f);
                 ImGui::Combo("##renderView", &renderView_, views, IM_ARRAYSIZE(views));
@@ -219,17 +225,47 @@ void LightControls::draw(const Scene& scene, float fps, bool panelOpen, bool mou
 
                 drawDisplayControls(controls);
                 ImGui::Separator();
-                ImGui::TextUnformatted("WASD / Arrows   Move");
+                ImGui::TextWrapped("Move  %s, %s, %s, %s", engine.bindingName(InputAction::Forward).c_str(),
+                                   engine.bindingName(InputAction::Left).c_str(),
+                                   engine.bindingName(InputAction::Back).c_str(),
+                                   engine.bindingName(InputAction::Right).c_str());
                 ImGui::TextUnformatted("Click scene     Capture mouse");
                 ImGui::TextUnformatted("Esc             Release mouse");
-                ImGui::TextUnformatted("E               Console power");
-                ImGui::TextUnformatted("F               Flashlight");
+                ImGui::Text("%s  Jump on deck", engine.bindingName(InputAction::Jump).c_str());
+                ImGui::Text("%s  Console power", engine.bindingName(InputAction::Interact).c_str());
+                ImGui::Text("%s  Flashlight", engine.bindingName(InputAction::Flashlight).c_str());
+                ImGui::Text("%s  Restart", engine.bindingName(InputAction::Restart).c_str());
+                if (offerCinematic) {
+                    ImGui::Text("%s  Room cinematic", engine.bindingName(InputAction::Cinematic).c_str());
+                }
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Performance")) {
+                ImGui::TextWrapped("%s", engine.deviceName().c_str());
+                if (const auto& frame = controls.lastFrame) {
+                    ImGui::Text("%d x %d drawable", frame->drawable.width, frame->drawable.height);
+                    ImGui::Text("CPU %.2f ms", frame->cpuMs);
+                    if (frame->gpuMs) ImGui::Text("GPU %.2f ms", *frame->gpuMs);
+                    if (frame->shadowGpuMs) ImGui::Text("Shadow GPU %.2f ms", *frame->shadowGpuMs);
+                    ImGui::TextWrapped("%zu forward and %zu shadow draws", frame->draws, frame->shadowDraws);
+                    ImGui::TextWrapped("%zu objects, %zu parts, %zu materials",
+                                       frame->visibleObjects, frame->visibleParts, frame->visibleMaterials);
+                    ImGui::Text("%.2f MiB resident textures", static_cast<double>(frame->textureBytes) / 1048576);
+                }
+                ImGui::Separator();
+                const auto uploads = engine.uploadStats();
+                ImGui::Text("Scene load %.1f ms", sceneLoadMs_);
+                ImGui::Text("First frame %.1f ms from startup", firstFrameMs_);
+                ImGui::TextWrapped("%.2f MiB uploaded in %zu submissions",
+                                   static_cast<double>(uploads.bytes) / 1048576, uploads.submissions);
+                ImGui::Text("Upload %.1f ms, materials %.1f ms", uploads.transferMs, uploads.materialMs);
                 ImGui::EndTabItem();
             }
             ImGui::EndTabBar();
         }
     }
     ImGui::End();
+    return playCinematic;
 }
 
 void LightControls::drawLighting(const Scene& scene) {

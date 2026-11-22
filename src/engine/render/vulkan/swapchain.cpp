@@ -4,6 +4,11 @@
 
 #include <SDL3/SDL.h>
 
+#if defined(_WIN32)
+#include <windows.h>
+#include <vulkan/vulkan_win32.h>
+#endif
+
 #include <algorithm>
 #include <limits>
 
@@ -38,9 +43,29 @@ VkCompositeAlphaFlagBitsKHR chooseAlpha(VkCompositeAlphaFlagsKHR supported) {
 
 Swapchain::Swapchain(const Context& context, const Window& window, VkSwapchainKHR previous, bool vsync)
     : Swapchain(context) {
+    bool captureCompatible = false;
+    const void* presentationPolicy = nullptr;
+#if defined(_WIN32)
+    captureCompatible = window.displaySettings().mode == WindowMode::BorderlessFullscreen;
+    auto exclusive = info<VkSurfaceFullScreenExclusiveInfoEXT>(
+        VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT);
+    if (captureCompatible && context.fullScreenExclusiveControl) {
+        exclusive.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT;
+        presentationPolicy = &exclusive;
+    }
+#endif
     VkSurfaceCapabilitiesKHR capabilities{};
     check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(context.physicalDevice, context.surface,
                                                     &capabilities), "Query swapchain capabilities");
+    if (presentationPolicy) {
+        auto surfaceInfo = info<VkPhysicalDeviceSurfaceInfo2KHR>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR);
+        surfaceInfo.surface = context.surface;
+        surfaceInfo.pNext = presentationPolicy;
+        auto caps = info<VkSurfaceCapabilities2KHR>(VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR);
+        check(vkGetPhysicalDeviceSurfaceCapabilities2KHR(context.physicalDevice, &surfaceInfo, &caps),
+              "Query borderless swapchain capabilities");
+        capabilities = caps.surfaceCapabilities;
+    }
 
     extent = capabilities.currentExtent;
     if (extent.width == std::numeric_limits<uint32_t>::max()) {
@@ -70,6 +95,7 @@ Swapchain::Swapchain(const Context& context, const Window& window, VkSwapchainKH
     }
 
     auto createInfo = info<VkSwapchainCreateInfoKHR>(VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR);
+    createInfo.pNext = presentationPolicy;
     createInfo.surface = context.surface;
     createInfo.minImageCount = imageCount;
     createInfo.imageFormat = format;
@@ -87,8 +113,10 @@ Swapchain::Swapchain(const Context& context, const Window& window, VkSwapchainKH
     createInfo.preTransform = capabilities.currentTransform;
     createInfo.compositeAlpha = chooseAlpha(capabilities.supportedCompositeAlpha);
     createInfo.presentMode = VK_PRESENT_MODE_FIFO_KHR;
-    const char* presentModeName = "FIFO";
-    if (!vsync) {
+    const char* presentModeName = captureCompatible
+        ? (presentationPolicy ? "FIFO (borderless, exclusive disallowed)" : "FIFO (borderless)") : "FIFO";
+    // Avoid immediate tearing presentation for Windows desktop capture in borderless mode.
+    if (!vsync && !captureCompatible) {
         const auto modes = enumerate<VkPresentModeKHR>(
             [&](auto* count, auto* data) {
                 return vkGetPhysicalDeviceSurfacePresentModesKHR(context.physicalDevice,

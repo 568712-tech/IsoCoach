@@ -84,6 +84,7 @@ struct MaterialData {
     float normalScale = 1;
     float occlusionStrength = 1;
     std::array<float, 3> emissive{};
+    float emissiveStrength = 1; // Scales emissive radiance, including the base color of unlit materials.
 };
 using MaterialResource = ResourceHandle<MaterialData>;
 

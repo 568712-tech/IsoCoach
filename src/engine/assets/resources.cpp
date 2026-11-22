@@ -67,7 +67,8 @@ MaterialResource Resources::add(MaterialData material) {
     if (!std::ranges::all_of(material.baseColor, unit) ||
         !std::ranges::all_of(material.emissive, unit) || !unit(material.metallic) ||
         !unit(material.roughness) || !unit(material.occlusionStrength) ||
-        !std::isfinite(material.normalScale)) {
+        !std::isfinite(material.normalScale) || !std::isfinite(material.emissiveStrength) ||
+        material.emissiveStrength < 0.0f) {
         throw std::invalid_argument("Invalid material factors");
     }
     for (const auto& texture : {material.baseColorTexture, material.emissiveTexture}) {

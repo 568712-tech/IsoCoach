@@ -10,10 +10,11 @@ layout(location = 2) in vec3 normal;
 layout(location = 3) in vec2 uv;
 layout(location = 4) in vec4 tangent;
 layout(location = 0) out vec3 fragColor;
-layout(location = 1) out vec3 worldNormal;
-layout(location = 2) out vec3 worldPosition;
-layout(location = 3) out vec2 fragUV;
-layout(location = 4) out vec4 worldTangent;
+layout(location = 1) centroid out vec3 worldNormal;
+layout(location = 2) centroid out vec3 worldPosition;
+layout(location = 3) centroid out vec2 fragUV;
+layout(location = 4) centroid out vec4 worldTangent;
+layout(location = 5) flat out uint directLightMask;
 
 void main() {
     DrawTransform transform = objects[gl_InstanceIndex];
@@ -27,4 +28,5 @@ void main() {
     worldNormal = mat3(x.xyz, y.xyz, z.xyz) * normal;
     fragUV = uv;
     worldTangent = vec4(mat3(transform.model) * tangent.xyz, tangent.w);
+    directLightMask = transform.lightMask;
 }

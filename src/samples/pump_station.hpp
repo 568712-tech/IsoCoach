@@ -2,6 +2,7 @@
 
 namespace diver::samples {
 
-bool runPumpStation(bool benchmark = false);
+bool runPumpStation(bool benchmark = false, bool checkBudgets = false);
+bool runMaterialTest();
 
 }

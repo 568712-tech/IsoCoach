@@ -10,6 +10,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace diver {
 namespace {
@@ -26,19 +27,25 @@ void captureMouse(const Window& window, bool enabled) {
     }
 }
 
-struct ActionBinding {
-    SDL_Scancode scancode;
-    bool FrameInput::*pressed;
-};
+constexpr std::array<std::array<int, 2>, inputActionNames.size()> defaultBindings{{
+    {SDL_SCANCODE_W, SDL_SCANCODE_UP}, {SDL_SCANCODE_S, SDL_SCANCODE_DOWN},
+    {SDL_SCANCODE_A, SDL_SCANCODE_LEFT}, {SDL_SCANCODE_D, SDL_SCANCODE_RIGHT},
+    {SDL_SCANCODE_SPACE}, {SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RSHIFT},
+    {SDL_SCANCODE_E}, {SDL_SCANCODE_F}, {SDL_SCANCODE_V}, {SDL_SCANCODE_TAB},
+    {SDL_SCANCODE_R}, {SDL_SCANCODE_SPACE}, {SDL_SCANCODE_SPACE}, {SDL_SCANCODE_C},
+}};
 
-constexpr ActionBinding actionBindings[]{
-    {SDL_SCANCODE_E, &FrameInput::interactPressed},
-    {SDL_SCANCODE_F, &FrameInput::flashlightPressed},
-    {SDL_SCANCODE_V, &FrameInput::changeViewPressed},
-    {SDL_SCANCODE_TAB, &FrameInput::minigamePressed},
-    {SDL_SCANCODE_R, &FrameInput::restartPressed},
-    {SDL_SCANCODE_SPACE, &FrameInput::startPressed},
+constexpr std::array pressedActions{
+    &FrameInput::interactPressed, &FrameInput::flashlightPressed, &FrameInput::changeViewPressed,
+    &FrameInput::minigamePressed, &FrameInput::restartPressed, &FrameInput::startPressed,
+    &FrameInput::jumpPressed, &FrameInput::cinematicPressed,
 };
+static_assert(pressedActions.size() == inputActionNames.size() - static_cast<std::size_t>(InputAction::Interact));
+
+auto textureMaps(const MaterialData& material) {
+    return std::array{material.baseColorTexture, material.normalTexture, material.metallicRoughnessTexture,
+                      material.occlusionTexture, material.emissiveTexture};
+}
 
 double eventSeconds(Uint64 ticks) {
     return static_cast<double>(ticks) / 1'000'000'000.0;
@@ -53,14 +60,49 @@ struct Engine::RenderState {
     std::vector<std::optional<MeshHandle>> meshes;
     std::vector<std::optional<std::size_t>> textures;
     std::vector<std::optional<std::size_t>> materials;
-    std::vector<bool> uploadedModels;
+    std::vector<std::optional<ModelResource>> uploadedModels;
     std::vector<MeshDraw> draws;
+    std::vector<std::optional<Mat4>> instanceTransforms;
 };
 
 Engine::Engine(int width, int height, const char* title, bool vsync)
-    : window_(title, width, height), render_(std::make_unique<RenderState>(window_, vsync)) {}
+    : window_(title, width, height), render_(std::make_unique<RenderState>(window_, vsync)),
+      bindings_(defaultBindings) {}
 
 Engine::~Engine() = default;
+
+UploadStats Engine::uploadStats() const { return render_->renderer.uploadStats(); }
+std::string Engine::deviceName() const { return render_->renderer.deviceName(); }
+
+bool Engine::bind(InputAction action, std::string_view key) {
+    const auto code = SDL_GetScancodeFromName(std::string(key).c_str());
+    if (code == SDL_SCANCODE_UNKNOWN || code == SDL_SCANCODE_ESCAPE || code == SDL_SCANCODE_F1 ||
+        (code >= SDL_SCANCODE_1 && code <= SDL_SCANCODE_3)) {
+        return false;
+    }
+    bindings_.at(static_cast<std::size_t>(action)) = {code};
+    return true;
+}
+
+std::string Engine::bindingName(InputAction action) const {
+    const auto& codes = bindings_.at(static_cast<std::size_t>(action));
+    std::string names = SDL_GetScancodeName(static_cast<SDL_Scancode>(codes[0]));
+    if (codes[1]) {
+        names += " / ";
+        names += SDL_GetScancodeName(static_cast<SDL_Scancode>(codes[1]));
+    }
+    return names;
+}
+
+bool Engine::bound(InputAction action, int scancode) const {
+    const auto& codes = bindings_[static_cast<std::size_t>(action)];
+    return scancode != SDL_SCANCODE_UNKNOWN && (scancode == codes[0] || scancode == codes[1]);
+}
+
+bool Engine::held(InputAction action, const bool* keys) const {
+    const auto& codes = bindings_[static_cast<std::size_t>(action)];
+    return keys[codes[0]] || (codes[1] && keys[codes[1]]);
+}
 
 void Engine::setMouseActionMode(bool enabled, bool selectionMenu) {
     auto* window = window_.native();
@@ -85,37 +127,108 @@ void Engine::upload(ModelResource model) {
     if (ready[model.index_]) {
         return;
     }
-    for (const auto& part : parts) {
-        const auto& material = resources_.get(part.material);
-        const auto materialIndex = part.material.index_;
-        if (materialIndex >= render_->materials.size()) {
-            render_->materials.resize(materialIndex + 1);
-        }
-        if (!render_->materials[materialIndex]) {
-            const std::array maps{material.baseColorTexture, material.normalTexture,
-                material.metallicRoughnessTexture, material.occlusionTexture, material.emissiveTexture};
-            std::array<std::optional<std::size_t>, 5> handles{};
-            for (std::size_t i = 0; i < maps.size(); ++i) {
-                if (!maps[i]) continue;
-                const auto index = maps[i]->index_;
+    auto& renderer = render_->renderer;
+    std::vector<std::size_t> newMeshes, newTextures;
+    renderer.beginResourceUpload();
+    try {
+        for (const auto& part : parts) {
+            for (const auto& map : textureMaps(resources_.get(part.material))) {
+                if (!map) continue;
+                const auto index = map->index_;
                 if (index >= render_->textures.size()) render_->textures.resize(index + 1);
-                auto& texture = render_->textures[index];
-                if (!texture) texture = render_->renderer.createTexture(resources_.get(*maps[i]));
-                handles[i] = texture;
+                if (!render_->textures[index]) {
+                    newTextures.push_back(index);
+                    render_->textures[index] = renderer.createTexture(resources_.get(*map));
+                }
             }
-            render_->materials[materialIndex] = render_->renderer.createMaterial(material, handles);
+            const auto index = part.mesh.index_;
+            if (index >= render_->meshes.size()) render_->meshes.resize(index + 1);
+            if (!render_->meshes[index]) {
+                newMeshes.push_back(index);
+                const auto& mesh = resources_.get(part.mesh);
+                render_->meshes[index] = renderer.createMesh(mesh.vertices, mesh.indices);
+            }
         }
-        const auto index = part.mesh.index_;
-        if (index >= render_->meshes.size()) {
-            render_->meshes.resize(index + 1);
+        renderer.finishResourceUpload();
+    } catch (...) {
+        renderer.cancelResourceUpload();
+        for (auto index : newTextures) render_->textures[index].reset();
+        for (auto index : newMeshes) render_->meshes[index].reset();
+        throw;
+    }
+    std::vector<std::size_t> newMaterials;
+    try {
+        for (const auto& part : parts) {
+            const auto& material = resources_.get(part.material);
+            const auto index = part.material.index_;
+            if (index >= render_->materials.size()) render_->materials.resize(index + 1);
+            if (!render_->materials[index]) {
+                const auto maps = textureMaps(material);
+                std::array<std::optional<std::size_t>, 5> handles{};
+                for (std::size_t i = 0; i < maps.size(); ++i) {
+                    if (maps[i]) handles[i] = render_->textures[maps[i]->index_];
+                }
+                newMaterials.push_back(index);
+                render_->materials[index] = renderer.createMaterial(material, handles);
+            }
         }
-        auto& uploaded = render_->meshes[index];
-        if (!uploaded) {
-            const auto& mesh = resources_.get(part.mesh);
-            uploaded = render_->renderer.createMesh(mesh.vertices, mesh.indices);
+    } catch (...) {
+        for (const auto index : newMaterials) {
+            auto& material = render_->materials[index];
+            if (material) renderer.destroyUnusedMaterial(*material);
+            material.reset();
+        }
+        throw;
+    }
+    ready[model.index_] = model;
+}
+
+void Engine::unload(ModelResource model) {
+    const auto& parts = resources_.get(model).parts;
+    auto& state = *render_;
+    if (model.index_ >= state.uploadedModels.size() || !state.uploadedModels[model.index_]) return;
+
+    std::vector<bool> keptMeshes(state.meshes.size()), keptMaterials(state.materials.size()),
+        keptTextures(state.textures.size());
+    for (const auto& other : state.uploadedModels) {
+        if (!other || *other == model) continue;
+        for (const auto& part : resources_.get(*other).parts) {
+            keptMeshes[part.mesh.index_] = true;
+            if (keptMaterials[part.material.index_]) continue;
+            keptMaterials[part.material.index_] = true;
+            for (const auto& map : textureMaps(resources_.get(part.material))) {
+                if (map) keptTextures[map->index_] = true;
+            }
         }
     }
-    ready[model.index_] = true;
+
+    Renderer::RetiredResources retired;
+    std::vector<std::size_t> meshSlots, materialSlots, textureSlots;
+    for (const auto& part : parts) {
+        const auto mesh = part.mesh.index_;
+        if (!keptMeshes[mesh]) {
+            keptMeshes[mesh] = true;
+            meshSlots.push_back(mesh);
+            retired.meshes.push_back(state.meshes[mesh]->index_);
+        }
+        const auto material = part.material.index_;
+        if (keptMaterials[material]) continue;
+        keptMaterials[material] = true;
+        materialSlots.push_back(material);
+        retired.materials.push_back(*state.materials[material]);
+        for (const auto& map : textureMaps(resources_.get(part.material))) {
+            if (!map || keptTextures[map->index_]) continue;
+            const auto texture = map->index_;
+            keptTextures[texture] = true;
+            textureSlots.push_back(texture);
+            retired.textures.push_back(*state.textures[texture]);
+        }
+    }
+    state.renderer.retire(std::move(retired));
+    for (const auto index : meshSlots) state.meshes[index].reset();
+    for (const auto index : materialSlots) state.materials[index].reset();
+    for (const auto index : textureSlots) state.textures[index].reset();
+    state.uploadedModels[model.index_].reset();
 }
 
 bool Engine::handleEvent(const SDL_Event& event, FrameInput& input) {
@@ -126,6 +239,8 @@ bool Engine::handleEvent(const SDL_Event& event, FrameInput& input) {
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
     case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
     case SDL_EVENT_WINDOW_RESTORED:
+    case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+    case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
         render_->renderer.resize();
         break;
     case SDL_EVENT_MOUSE_MOTION:
@@ -148,15 +263,17 @@ bool Engine::handleEvent(const SDL_Event& event, FrameInput& input) {
                     event.key.scancode <= SDL_SCANCODE_3) {
                     input.difficultySelection = static_cast<std::size_t>(event.key.scancode - SDL_SCANCODE_1);
                 }
-                for (const auto& binding : actionBindings) {
-                    if (event.key.scancode == binding.scancode) input.*binding.pressed = true;
+                for (std::size_t i = 0; i < pressedActions.size(); ++i) {
+                    const auto action = static_cast<InputAction>(static_cast<std::size_t>(InputAction::Interact) + i);
+                    if (bound(action, event.key.scancode)) input.*pressedActions[i] = true;
                 }
-                if (event.key.scancode == SDL_SCANCODE_E && !input.interactPressedAt) {
+                if (bound(InputAction::Interact, event.key.scancode) && !input.interactPressedAt) {
                     input.interactPressedAt = eventSeconds(event.key.timestamp);
                 }
             }
             break;
         }
+        input.escapePressed |= !event.key.repeat && SDL_GetKeyboardFocus() == window_.native();
         [[fallthrough]];
     case SDL_EVENT_WINDOW_FOCUS_LOST:
     case SDL_EVENT_WINDOW_MINIMIZED:
@@ -175,12 +292,9 @@ bool Engine::handleEvent(const SDL_Event& event, FrameInput& input) {
 void Engine::sampleMovement(FrameInput& input) const {
     if (SDL_GetKeyboardFocus() == window_.native()) {
         const bool* keys = SDL_GetKeyboardState(nullptr);
-        input.moveForward = static_cast<float>(keys[SDL_SCANCODE_W] || keys[SDL_SCANCODE_UP]) -
-                            static_cast<float>(keys[SDL_SCANCODE_S] || keys[SDL_SCANCODE_DOWN]);
-        input.moveRight = static_cast<float>(keys[SDL_SCANCODE_D] || keys[SDL_SCANCODE_RIGHT]) -
-                          static_cast<float>(keys[SDL_SCANCODE_A] || keys[SDL_SCANCODE_LEFT]);
-        input.moveUp = static_cast<float>(keys[SDL_SCANCODE_SPACE]) -
-                       static_cast<float>(keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT]);
+        input.moveForward = static_cast<float>(held(InputAction::Forward, keys)) - held(InputAction::Back, keys);
+        input.moveRight = static_cast<float>(held(InputAction::Right, keys)) - held(InputAction::Left, keys);
+        input.moveUp = static_cast<float>(held(InputAction::Rise, keys)) - held(InputAction::Descend, keys);
     }
 }
 
@@ -188,9 +302,16 @@ bool Engine::render(const Scene& scene, FrameStats& stats, ImDrawData* overlay) 
     const auto start = Clock::now();
     auto& draws = render_->draws;
     draws.clear();
+    auto& transforms = render_->instanceTransforms;
+    transforms.resize(scene.instances.size());
     for (std::size_t object = 0; object < scene.instances.size(); ++object) {
         const auto& instance = scene.instances[object];
-        if (!instance.visible) {
+        if (instance.parent && *instance.parent >= object) {
+            throw std::logic_error("Scene instance parents must precede their children");
+        }
+        auto& transform = transforms[object];
+        transform.reset();
+        if (!instance.visible || (instance.parent && !transforms[*instance.parent])) {
             continue;
         }
         const auto& model = resources_.get(instance.model);
@@ -198,7 +319,8 @@ bool Engine::render(const Scene& scene, FrameStats& stats, ImDrawData* overlay) 
         if (index >= render_->uploadedModels.size() || !render_->uploadedModels[index]) {
             throw std::logic_error("Upload each visible model before rendering its scene");
         }
-        const auto transform = instance.transform.matrix();
+        transform = instance.transform.matrix();
+        if (instance.parent) transform = *transforms[*instance.parent] * *transform;
         for (const auto& part : model.parts) {
             const auto& material = resources_.get(part.material);
             const auto& uploaded = render_->meshes[part.mesh.index_];
@@ -206,7 +328,7 @@ bool Engine::render(const Scene& scene, FrameStats& stats, ImDrawData* overlay) 
             for (std::size_t channel = 0; channel < color.size(); ++channel) {
                 color[channel] *= instance.tint[channel];
             }
-            draws.push_back({*uploaded, transform, color, material.shading,
+            draws.push_back({*uploaded, *transform, color, material.shading,
                              render_->materials[part.material.index_], object});
         }
     }
@@ -224,6 +346,7 @@ bool Engine::render(const Scene& scene, FrameStats& stats, ImDrawData* overlay) 
     stats.gpuMs = submitted.gpuMs;
     stats.shadowDraws = submitted.shadowDraws;
     stats.shadowGpuMs = submitted.shadowGpuMs;
+    stats.drawable = submitted.drawable;
     return presented;
 }
 
@@ -278,7 +401,7 @@ void Engine::run(Scene& scene, const std::function<void(Scene&, const FrameInput
             }
             return true;
         }
-        if (event.type == SDL_EVENT_KEY_DOWN && event.key.scancode == SDL_SCANCODE_TAB &&
+        if (event.type == SDL_EVENT_KEY_DOWN && bound(InputAction::Minigame, event.key.scancode) &&
             SDL_GetKeyboardFocus() == window) {
             if (!event.key.repeat) panelOpen = false;
             return handleEvent(event, input);
@@ -332,7 +455,9 @@ void Engine::run(Scene& scene, const std::function<void(Scene&, const FrameInput
                 std::chrono::duration<float>(now - previousFrame).count(), 0.1f);
             previousFrame = now;
 
-            input.gameplayPaused = panelOpen || SDL_GetKeyboardFocus() != window ||
+            input.menuOpen = panelOpen;
+            input.windowFocused = SDL_GetKeyboardFocus() == window;
+            input.gameplayPaused = panelOpen || !input.windowFocused ||
                 (mouseActionMode_ && !mouseActionMenu_ && !SDL_GetWindowRelativeMouseMode(window));
             input.actionFrameStart = previousActionTime;
             input.actionFrameEnd = eventSeconds(SDL_GetTicksNS());
@@ -364,6 +489,7 @@ void Engine::run(Scene& scene, const std::function<void(Scene&, const FrameInput
                     }
                 }
                 drawOverlay(fps, panelOpen, SDL_GetWindowRelativeMouseMode(window), controls);
+                if (std::exchange(controls.closeMenu, false)) panelOpen = false;
                 ImGui::Render();
                 overlay = ImGui::GetDrawData();
                 updateMs += elapsedMs(overlayStart);
@@ -372,6 +498,7 @@ void Engine::run(Scene& scene, const std::function<void(Scene&, const FrameInput
             stats.cpuMs = updateMs;
             if (render(scene, stats, overlay)) {
                 if (drawOverlay) {
+                    controls.lastFrame = stats;
                     ++presentedFrames;
                     const auto presentedAt = Clock::now();
                     const float elapsed = std::chrono::duration<float>(presentedAt - fpsStart).count();

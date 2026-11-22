@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/platform/window.hpp"
+#include "engine/render/renderer.hpp"
 #include "engine/scene/scene.hpp"
 
 #include <functional>
@@ -8,6 +9,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 
 union SDL_Event;
 struct ImDrawData;
@@ -15,6 +17,15 @@ struct ImDrawData;
 namespace diver {
 
 enum class MouseAction { Primary, Secondary };
+enum class InputAction {
+    Forward, Back, Left, Right, Rise, Descend, Interact, Flashlight, ChangeView, Minigame, Restart, Start, Jump,
+    Cinematic, Count
+};
+
+inline constexpr std::array<std::string_view, static_cast<std::size_t>(InputAction::Count)> inputActionNames{
+    "forward", "back", "left", "right", "rise", "descend",
+    "interact", "flashlight", "view", "minigame", "restart", "start", "jump", "cinematic",
+};
 
 struct MouseActionPress {
     MouseAction button;
@@ -34,6 +45,11 @@ struct FrameInput {
     bool minigamePressed{};
     bool restartPressed{};
     bool startPressed{};
+    bool jumpPressed{};
+    bool cinematicPressed{};
+    bool escapePressed{};
+    bool menuOpen{};
+    bool windowFocused{};
     bool gameplayPaused{};
     std::optional<std::size_t> difficultySelection{};
     double actionFrameStart{};
@@ -53,15 +69,18 @@ struct FrameStats {
     std::optional<double> gpuMs;
     std::size_t shadowDraws{};
     std::optional<double> shadowGpuMs;
+    Resolution drawable;
 };
 
 struct FrameControls {
     int frameRateCap = 240; // Zero means unlimited.
+    bool closeMenu{};
     float mouseSensitivity = 1.0f;
     DisplaySettings display;
     DisplayOptions displayOptions;
     std::optional<DisplaySettings> requestedDisplay;
     std::string displayError;
+    std::optional<FrameStats> lastFrame;
 };
 
 class Engine {
@@ -70,7 +89,13 @@ public:
     ~Engine();
 
     Resources& resources() { return resources_; }
+    bool bind(InputAction action, std::string_view key);
+    std::string bindingName(InputAction action) const;
+    UploadStats uploadStats() const;
+    std::string deviceName() const;
     void upload(ModelResource model);
+    // Remove the model from visible scenes before unloading. CPU descriptions can be uploaded again.
+    void unload(ModelResource model);
     void setMouseActionMode(bool enabled, bool selectionMenu);
     void run(Scene& scene, const std::function<void(Scene&, const FrameInput&)>& update = {},
              const std::function<bool(const FrameStats&)>& onPresent = {},
@@ -81,11 +106,14 @@ private:
     bool handleEvent(const SDL_Event& event, FrameInput& input);
     void sampleMovement(FrameInput& input) const;
     bool render(const Scene& scene, FrameStats& stats, ImDrawData* overlay);
+    bool bound(InputAction action, int scancode) const;
+    bool held(InputAction action, const bool* keys) const;
 
     struct RenderState;
     Window window_;
     Resources resources_;
     std::unique_ptr<RenderState> render_;
+    std::array<std::array<int, 2>, inputActionNames.size()> bindings_;
     bool mouseActionMode_{};
     bool mouseActionMenu_{};
 };
