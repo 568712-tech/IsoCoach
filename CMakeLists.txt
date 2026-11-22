@@ -241,6 +241,7 @@ add_executable(Diver
     src/samples/cube_demo.cpp
     src/samples/light_controls.cpp
     src/samples/pump_station.cpp
+    src/samples/station_challenge.cpp
 )
 
 target_link_libraries(Diver

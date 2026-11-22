@@ -6,12 +6,20 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 
 union SDL_Event;
 struct ImDrawData;
 
 namespace diver {
+
+enum class MouseAction { Primary, Secondary };
+
+struct MouseActionPress {
+    MouseAction button;
+    double seconds;
+};
 
 struct FrameInput {
     float lookX{};
@@ -23,6 +31,15 @@ struct FrameInput {
     bool interactPressed{};
     bool flashlightPressed{};
     bool changeViewPressed{};
+    bool minigamePressed{};
+    bool restartPressed{};
+    bool startPressed{};
+    bool gameplayPaused{};
+    std::optional<std::size_t> difficultySelection{};
+    double actionFrameStart{};
+    double actionFrameEnd{};
+    std::optional<double> interactPressedAt{};
+    std::span<const MouseActionPress> mouseActions{};
 };
 
 struct FrameStats {
@@ -34,6 +51,8 @@ struct FrameStats {
     std::size_t textureBytes{};
     double cpuMs{};
     std::optional<double> gpuMs;
+    std::size_t shadowDraws{};
+    std::optional<double> shadowGpuMs;
 };
 
 struct FrameControls {
@@ -52,6 +71,7 @@ public:
 
     Resources& resources() { return resources_; }
     void upload(ModelResource model);
+    void setMouseActionMode(bool enabled, bool selectionMenu);
     void run(Scene& scene, const std::function<void(Scene&, const FrameInput&)>& update = {},
              const std::function<bool(const FrameStats&)>& onPresent = {},
              const std::function<void(float fps, bool panelOpen, bool mouseCaptured,
@@ -66,6 +86,8 @@ private:
     Window window_;
     Resources resources_;
     std::unique_ptr<RenderState> render_;
+    bool mouseActionMode_{};
+    bool mouseActionMenu_{};
 };
 
 }

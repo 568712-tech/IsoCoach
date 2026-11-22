@@ -41,6 +41,8 @@ struct RenderStats {
     std::size_t textureBytes{};
     double cpuMs{};
     std::optional<double> gpuMs;
+    std::size_t shadowDraws{};
+    std::optional<double> shadowGpuMs;
 };
 
 class Renderer {

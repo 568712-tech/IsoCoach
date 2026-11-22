@@ -26,6 +26,24 @@ void captureMouse(const Window& window, bool enabled) {
     }
 }
 
+struct ActionBinding {
+    SDL_Scancode scancode;
+    bool FrameInput::*pressed;
+};
+
+constexpr ActionBinding actionBindings[]{
+    {SDL_SCANCODE_E, &FrameInput::interactPressed},
+    {SDL_SCANCODE_F, &FrameInput::flashlightPressed},
+    {SDL_SCANCODE_V, &FrameInput::changeViewPressed},
+    {SDL_SCANCODE_TAB, &FrameInput::minigamePressed},
+    {SDL_SCANCODE_R, &FrameInput::restartPressed},
+    {SDL_SCANCODE_SPACE, &FrameInput::startPressed},
+};
+
+double eventSeconds(Uint64 ticks) {
+    return static_cast<double>(ticks) / 1'000'000'000.0;
+}
+
 }
 
 struct Engine::RenderState {
@@ -43,6 +61,20 @@ Engine::Engine(int width, int height, const char* title, bool vsync)
     : window_(title, width, height), render_(std::make_unique<RenderState>(window_, vsync)) {}
 
 Engine::~Engine() = default;
+
+void Engine::setMouseActionMode(bool enabled, bool selectionMenu) {
+    auto* window = window_.native();
+    const bool capture = !selectionMenu;
+    if (selectionMenu != mouseActionMenu_ && (selectionMenu || enabled) &&
+        SDL_GetKeyboardFocus() == window && SDL_GetWindowRelativeMouseMode(window) != capture) {
+        captureMouse(window_, capture);
+        if (capture && ImGui::GetCurrentContext()) {
+            ImGui::GetIO().AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+        }
+    }
+    mouseActionMode_ = enabled;
+    mouseActionMenu_ = selectionMenu;
+}
 
 void Engine::upload(ModelResource model) {
     const auto& parts = resources_.get(model).parts;
@@ -103,7 +135,7 @@ bool Engine::handleEvent(const SDL_Event& event, FrameInput& input) {
         }
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
-        if (event.button.button == SDL_BUTTON_LEFT &&
+        if (!mouseActionMenu_ && event.button.button == SDL_BUTTON_LEFT &&
             SDL_GetKeyboardFocus() == window_.native() &&
             !SDL_GetWindowRelativeMouseMode(window_.native())) {
             captureMouse(window_, true);
@@ -112,9 +144,16 @@ bool Engine::handleEvent(const SDL_Event& event, FrameInput& input) {
     case SDL_EVENT_KEY_DOWN:
         if (event.key.scancode != SDL_SCANCODE_ESCAPE) {
             if (!event.key.repeat && SDL_GetKeyboardFocus() == window_.native()) {
-                input.interactPressed |= event.key.scancode == SDL_SCANCODE_E;
-                input.flashlightPressed |= event.key.scancode == SDL_SCANCODE_F;
-                input.changeViewPressed |= event.key.scancode == SDL_SCANCODE_TAB;
+                if (mouseActionMenu_ && event.key.scancode >= SDL_SCANCODE_1 &&
+                    event.key.scancode <= SDL_SCANCODE_3) {
+                    input.difficultySelection = static_cast<std::size_t>(event.key.scancode - SDL_SCANCODE_1);
+                }
+                for (const auto& binding : actionBindings) {
+                    if (event.key.scancode == binding.scancode) input.*binding.pressed = true;
+                }
+                if (event.key.scancode == SDL_SCANCODE_E && !input.interactPressedAt) {
+                    input.interactPressedAt = eventSeconds(event.key.timestamp);
+                }
             }
             break;
         }
@@ -183,6 +222,8 @@ bool Engine::render(const Scene& scene, FrameStats& stats, ImDrawData* overlay) 
     stats.textureBytes = submitted.textureBytes;
     stats.cpuMs += submitted.cpuMs;
     stats.gpuMs = submitted.gpuMs;
+    stats.shadowDraws = submitted.shadowDraws;
+    stats.shadowGpuMs = submitted.shadowGpuMs;
     return presented;
 }
 
@@ -190,9 +231,11 @@ void Engine::run(Scene& scene, const std::function<void(Scene&, const FrameInput
                  const std::function<bool(const FrameStats&)>& onPresent,
                  const std::function<void(float, bool, bool, FrameControls&)>& drawOverlay) {
     FrameInput input{};
+    std::vector<MouseActionPress> mouseActions;
     bool panelOpen = false;
     bool refreshDisplayOptions = true;
     auto* window = window_.native();
+    double previousActionTime = eventSeconds(SDL_GetTicksNS());
     FrameControls controls;
     if (drawOverlay) {
         const auto options = window_.displayOptions();
@@ -202,6 +245,19 @@ void Engine::run(Scene& scene, const std::function<void(Scene&, const FrameInput
         render_->renderer.enableOverlay();
     }
     const auto processEvent = [&](const SDL_Event& event) {
+        if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST || event.type == SDL_EVENT_WINDOW_MINIMIZED ||
+            (event.type == SDL_EVENT_KEY_DOWN && event.key.scancode == SDL_SCANCODE_ESCAPE)) {
+            mouseActions.clear();
+        }
+        if (mouseActionMode_ && !mouseActionMenu_ && !panelOpen && event.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
+            SDL_GetKeyboardFocus() == window && SDL_GetWindowRelativeMouseMode(window) &&
+            (event.button.button == SDL_BUTTON_LEFT || event.button.button == SDL_BUTTON_RIGHT)) {
+            mouseActions.push_back({
+                event.button.button == SDL_BUTTON_LEFT ? MouseAction::Primary : MouseAction::Secondary,
+                eventSeconds(event.button.timestamp),
+            });
+            return true;
+        }
         if (!drawOverlay) {
             return handleEvent(event, input);
         }
@@ -215,8 +271,17 @@ void Engine::run(Scene& scene, const std::function<void(Scene&, const FrameInput
             if (!event.key.repeat) {
                 panelOpen = !panelOpen;
                 refreshDisplayOptions = true;
+                mouseActions.clear();
+                if (panelOpen && mouseActionMode_ && SDL_GetWindowRelativeMouseMode(window)) {
+                    captureMouse(window_, false);
+                }
             }
             return true;
+        }
+        if (event.type == SDL_EVENT_KEY_DOWN && event.key.scancode == SDL_SCANCODE_TAB &&
+            SDL_GetKeyboardFocus() == window) {
+            if (!event.key.repeat) panelOpen = false;
+            return handleEvent(event, input);
         }
 
         const bool captured = SDL_GetWindowRelativeMouseMode(window);
@@ -236,12 +301,14 @@ void Engine::run(Scene& scene, const std::function<void(Scene&, const FrameInput
         render_->renderer.processOverlayEvent(event);
         if (panelOpen && !captured &&
             (event.type == SDL_EVENT_KEY_DOWN ||
-             (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ImGui::GetIO().WantCaptureMouse))) {
+             (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
+              (mouseActionMode_ || ImGui::GetIO().WantCaptureMouse)))) {
             return true;
         }
         const bool running = handleEvent(event, input);
         if (!captured && SDL_GetWindowRelativeMouseMode(window)) {
             ImGui::GetIO().AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+            if (mouseActionMode_) previousActionTime = eventSeconds(event.common.timestamp);
         }
         return running;
     };
@@ -265,8 +332,13 @@ void Engine::run(Scene& scene, const std::function<void(Scene&, const FrameInput
                 std::chrono::duration<float>(now - previousFrame).count(), 0.1f);
             previousFrame = now;
 
-            const bool captured = SDL_GetWindowRelativeMouseMode(window);
-            if (!panelOpen || captured) {
+            input.gameplayPaused = panelOpen || SDL_GetKeyboardFocus() != window ||
+                (mouseActionMode_ && !mouseActionMenu_ && !SDL_GetWindowRelativeMouseMode(window));
+            input.actionFrameStart = previousActionTime;
+            input.actionFrameEnd = eventSeconds(SDL_GetTicksNS());
+            input.mouseActions = mouseActions;
+            previousActionTime = input.actionFrameEnd;
+            if (!panelOpen || SDL_GetWindowRelativeMouseMode(window)) {
                 sampleMovement(input);
             }
             if (update) {
@@ -276,6 +348,7 @@ void Engine::run(Scene& scene, const std::function<void(Scene&, const FrameInput
                 update(scene, input);
             }
             input = {};
+            mouseActions.clear();
             double updateMs = elapsedMs(frameStart);
             ImDrawData* overlay = nullptr;
             if (drawOverlay) {
@@ -290,7 +363,7 @@ void Engine::run(Scene& scene, const std::function<void(Scene&, const FrameInput
                         refreshDisplayOptions = false;
                     }
                 }
-                drawOverlay(fps, panelOpen, captured, controls);
+                drawOverlay(fps, panelOpen, SDL_GetWindowRelativeMouseMode(window), controls);
                 ImGui::Render();
                 overlay = ImGui::GetDrawData();
                 updateMs += elapsedMs(overlayStart);
@@ -331,10 +404,12 @@ void Engine::run(Scene& scene, const std::function<void(Scene&, const FrameInput
             }
         } else {
             input = {};
+            mouseActions.clear();
             if (SDL_WaitEventTimeout(&event, 100) && !processEvent(event)) {
                 return;
             }
             previousFrame = Clock::now();
+            previousActionTime = eventSeconds(SDL_GetTicksNS());
             fpsStart = previousFrame;
             presentedFrames = 0;
             fps = 0.0f;

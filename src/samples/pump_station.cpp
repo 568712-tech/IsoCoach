@@ -2,6 +2,7 @@
 
 #include "engine/assets/cooked_model.hpp"
 #include "samples/light_controls.hpp"
+#include "samples/station_challenge.hpp"
 #include "samples/walk_camera.hpp"
 
 #include <SDL3/SDL_filesystem.h>
@@ -40,11 +41,23 @@ constexpr float ceilingLightY = 4.12f;
 constexpr std::array ceilingTubeOffsets{-0.091f, 0.091f};
 constexpr std::array ceilingFixtureDepths{-2.08f, 2.08f};
 constexpr std::size_t ceilingLight = localLightCount;
-static_assert(ceilingLight < maxLocalLights);
+constexpr std::size_t pedestalLight = ceilingLight + 1;
+static_assert(pedestalLight < maxLocalLights);
+constexpr std::array pulseZones{PulseZone::Left, PulseZone::Right};
+constexpr float pedestalLensHeight = 0.96f;
+constexpr float pedestalClearance = 0.28f;
 constexpr std::array pumpTransforms{
     Transform{.position = {-3.45f,0.03f,-0.42f}},
     Transform{.position = {3.42f,0.03f,-0.55f}, .scale = {1.06f,1.06f,1.19f}},
 };
+
+constexpr Vec3 pedestalPosition(PulseZone zone) {
+    auto position = StationChallenge::zoneCenter(zone);
+    const float side = zone == PulseZone::Left ? -1.0f : 1.0f;
+    position[0] += side * 1.30f;
+    position[1] = 0.03f;
+    return position;
+}
 
 Vertex vertex(Vec3 p, Vec3 normal, Vec3 color = white) {
     return {{p[0], p[1], p[2]}, {color[0], color[1], color[2]},
@@ -244,6 +257,57 @@ ModelResource upload(Engine& engine, std::initializer_list<ModelPart> parts) {
     const auto model = engine.resources().add(ModelData{{parts.begin(), parts.end()}});
     engine.upload(model);
     return model;
+}
+
+std::array<ModelResource, 2> buildPulseZone(Engine& engine) {
+    constexpr float radius = StationChallenge::zoneRadius;
+    MeshData rim, lights;
+    lathe(rim, {}, {{-0.021f,radius - 0.015f}, {0.004f,radius}, {0.018f,radius},
+                    {0.036f,radius - 0.028f}, {0.036f,radius - 0.074f},
+                    {0.026f,radius - 0.090f}, {0.026f,radius - 0.150f},
+                    {0.036f,radius - 0.166f}, {0.036f,radius - 0.193f},
+                    {-0.021f,radius - 0.222f}}, Axis::Up, 64);
+    lathe(lights, {}, {{0.028f,radius - 0.095f}, {0.028f,radius - 0.145f}}, Axis::Up, 64);
+
+    const auto tickPoint = [](float angle, float distance) -> Vec3 {
+        return {distance * std::cos(angle), -0.010f, -distance * std::sin(angle)};
+    };
+    constexpr int tickCount = 12;
+    for (int i = 0; i < tickCount; ++i) {
+        const float angle = turn * static_cast<float>(i) / tickCount;
+        const float a = angle - 0.072f;
+        const float b = angle + 0.072f;
+        quad(lights, {{tickPoint(a, radius - 0.24f), tickPoint(b, radius - 0.24f),
+                       tickPoint(b, radius - 0.30f), tickPoint(a, radius - 0.30f)}},
+             {0,1,0}, {0.62f,0.62f,0.62f});
+    }
+
+    auto& r = engine.resources();
+    const auto steel = r.add(MaterialData{
+        .shading = Shading::MetallicRoughness, .baseColor = {0.54f,0.60f,0.66f},
+        .metallic = 0.78f, .roughness = 0.23f, .emissive = {0.042f,0.050f,0.060f},
+    });
+    const auto led = r.add(MaterialData{Shading::Unlit});
+    return {upload(engine, {{r.add(std::move(rim)), steel}}),
+            upload(engine, {{r.add(std::move(lights)), led}})};
+}
+
+std::array<ModelResource, 2> buildPulsePedestal(Engine& engine, const Materials& materials) {
+    MeshData housing, lens;
+    lathe(housing, {}, {{0,0}, {0,0.176f}, {0.046f,0.176f}, {0.076f,0.137f}, {0.076f,0.072f},
+                        {0.80f,0.055f}, {0.86f,0.108f}, {0.91f,0.108f}, {0.91f,0}}, Axis::Up, 32);
+    lathe(housing, {}, {{1.01f,0}, {1.01f,0.112f}, {1.044f,0.110f}, {1.062f,0.082f},
+                        {1.062f,0}}, Axis::Up, 32);
+    lathe(lens, {}, {{0.907f,0.083f}, {0.925f,0.101f}, {0.996f,0.101f}, {1.015f,0.083f}},
+          Axis::Up, 24);
+    for (auto& v : lens.vertices) {
+        const float shade = v.position[1] > pedestalLensHeight ? 1.0f : 0.72f;
+        std::fill_n(v.color, 3, shade);
+    }
+
+    auto& r = engine.resources();
+    return {upload(engine, {{r.add(std::move(housing)), materials.metal}}),
+            upload(engine, {{r.add(std::move(lens)), r.add(MaterialData{Shading::Unlit})}})};
 }
 
 struct StationAssets {
@@ -552,7 +616,7 @@ ModelResource buildLightHousings(Engine& engine, const Materials& m) {
                            {r.add(std::move(safety)), m.safety}});
 }
 
-bool clearDeck(float x, float z) {
+bool clearDeck(float x, float z, bool pedestals = false) {
     if (std::abs(x) < 1.10f && std::abs(z - consolePosition[2]) < 0.84f) {
         return false;
     }
@@ -565,21 +629,27 @@ bool clearDeck(float x, float z) {
             return false;
         }
     }
+    if (pedestals) {
+        for (const auto zone : pulseZones) {
+            const auto position = pedestalPosition(zone);
+            if (std::hypot(x - position[0], z - position[2]) < pedestalClearance) return false;
+        }
+    }
     return true;
 }
 
-void walkDeck(WalkCamera& camera, const FrameInput& input) {
+void walkDeck(WalkCamera& camera, const FrameInput& input, bool pulseMode = false) {
     const float previousX = camera.x;
     const float previousZ = camera.z;
     camera.update(input);
     camera.x = std::clamp(camera.x, -6.54f, 6.54f);
-    camera.z = std::clamp(camera.z, -3.72f, 4.06f);
+    camera.z = std::clamp(camera.z, -3.72f, pulseMode ? roomEntry - 0.47f : 4.06f);
     camera.y = std::clamp(camera.y, 0.35f, 4.0f);
     // Resolve one axis at a time so movement continues along railings and equipment.
-    if (!clearDeck(camera.x, previousZ)) {
+    if (!clearDeck(camera.x, previousZ, pulseMode)) {
         camera.x = previousX;
     }
-    if (!clearDeck(camera.x, camera.z)) {
+    if (!clearDeck(camera.x, camera.z, pulseMode)) {
         camera.z = previousZ;
     }
 }
@@ -610,7 +680,7 @@ float fluorescentOutput(float seconds) {
 struct Benchmark {
     Clock::time_point start{}, previous{};
     float seconds{};
-    std::vector<double> intervals, cpu, gpu;
+    std::vector<double> intervals, cpu, gpu, shadowGpu;
     FrameStats peak;
 
     void updateCamera(WalkCamera& camera) {
@@ -651,11 +721,13 @@ struct Benchmark {
             intervals.push_back(std::chrono::duration<double, std::milli>(now - previous).count());
             cpu.push_back(frame.cpuMs);
             if (frame.gpuMs) gpu.push_back(*frame.gpuMs);
+            if (frame.shadowGpuMs) shadowGpu.push_back(*frame.shadowGpuMs);
             peak.draws = std::max(peak.draws, frame.draws);
             peak.visibleParts = std::max(peak.visibleParts, frame.visibleParts);
             peak.visibleObjects = std::max(peak.visibleObjects, frame.visibleObjects);
             peak.visibleMaterials = std::max(peak.visibleMaterials, frame.visibleMaterials);
             peak.textureBytes = std::max(peak.textureBytes, frame.textureBytes);
+            peak.shadowDraws = std::max(peak.shadowDraws, frame.shadowDraws);
         }
         previous = now;
         return seconds < benchmarkDuration;
@@ -674,9 +746,10 @@ struct Benchmark {
                     intervals.size(), p95(intervals), p95(cpu));
         if (!gpu.empty()) std::printf(", p95 GPU %.3f ms", p95(gpu));
         else std::fputs(", GPU timestamps unavailable", stdout);
+        if (!shadowGpu.empty()) std::printf(", p95 shadow pass %.3f ms GPU", p95(shadowGpu));
         std::printf(". Peak %zu visible objects, %zu parts, %zu materials, %zu draws, "
-                    "%zu texture allocation bytes.\n", peak.visibleObjects, peak.visibleParts,
-                    peak.visibleMaterials, peak.draws, peak.textureBytes);
+                    "%zu texture allocation bytes, %zu shadow draws.\n", peak.visibleObjects, peak.visibleParts,
+                    peak.visibleMaterials, peak.draws, peak.textureBytes, peak.shadowDraws);
         return true;
     }
 };
@@ -750,12 +823,13 @@ bool runPumpStation(bool benchmark) {
     };
     auto& inspectionLight = scene.localLights[flashlightLight];
     inspectionLight = {.color = {0.90f,0.96f,1.0f}, .range = 17.0f,
-                       .innerConeCos = 0.974f, .outerConeCos = 0.893f};
+                       .innerConeCos = 0.974f, .outerConeCos = 0.893f, .castsShadow = true};
 
     if (enclosed) scene.instances.push_back({buildRoom(engine, materials)});
     const auto firstCeilingLamp = scene.instances.size();
     WalkCamera overview{.x = 4.7f, .y = 6.4f, .z = 15.9f, .yaw = -0.287f, .pitch = 0.312f};
-    WalkCamera deck{.x = 0.0f, .y = 1.72f, .z = 3.52f, .yaw = 0.0f, .pitch = 0.12f};
+    constexpr WalkCamera deckStart{.x = 0.0f, .y = 1.72f, .z = 3.52f, .yaw = 0.0f, .pitch = 0.12f};
+    WalkCamera deck = deckStart;
     if (enclosed) {
         const auto tube = buildFluorescentTube(engine);
         for (float z : ceilingFixtureDepths) {
@@ -776,8 +850,28 @@ bool runPumpStation(bool benchmark) {
         scene.camera.verticalFov = 0.96f;
         overview = {.x = 1.43f, .y = 2.34f, .z = roomEntry - 0.50f, .yaw = -0.152f, .pitch = 0.064f};
     }
+    std::array<std::size_t, pulseZones.size()> ringInstances{};
+    std::array<std::size_t, pulseZones.size()> pedestalInstances{};
+    if (!benchmark) {
+        const auto [rim, strip] = buildPulseZone(engine);
+        const auto [stand, lens] = buildPulsePedestal(engine, materials);
+        for (std::size_t i = 0; i < pulseZones.size(); ++i) {
+            const auto zone = pulseZones[i];
+            const Transform ring{.position = StationChallenge::zoneCenter(zone)};
+            const Transform pedestal{.position = pedestalPosition(zone)};
+            ringInstances[i] = scene.instances.size();
+            scene.instances.push_back({rim, ring, false});
+            scene.instances.push_back({strip, ring, false});
+            pedestalInstances[i] = scene.instances.size();
+            scene.instances.push_back({stand, pedestal, false});
+            scene.instances.push_back({lens, pedestal, false});
+        }
+    }
+    WalkCamera pulseCamera = deckStart;
+    StationChallenge challenge;
     bool onDeck = false;
     bool flashlight = benchmark;
+    bool challengeFlashlight = true;
     bool powered = true;
     float power = 1.0f;
     float pulsePhase = 0.0f;
@@ -795,38 +889,69 @@ bool runPumpStation(bool benchmark) {
     const auto update = [&](Scene& world, const FrameInput& input) {
         world.localLights = defaultLights;
         world.light = defaultOverhead;
-        if (!benchmark && input.changeViewPressed) {
+        const bool togglingChallenge = !benchmark && input.minigamePressed;
+        if (!benchmark) {
+            if (challenge.active() && !challenge.selectionMenuOpen() && !togglingChallenge && !input.gameplayPaused) {
+                walkDeck(pulseCamera, input, true);
+                pulseCamera.y = deckStart.y;
+            }
+            challenge.update(input, pulseCamera);
+            engine.setMouseActionMode(challenge.active(), challenge.selectionMenuOpen());
+            const auto target = challenge.targetZone();
+            for (std::size_t i = 0; i < pulseZones.size(); ++i) {
+                auto& rim = world.instances[ringInstances[i]];
+                auto& strip = world.instances[ringInstances[i] + 1];
+                auto& stand = world.instances[pedestalInstances[i]];
+                auto& lens = world.instances[pedestalInstances[i] + 1];
+                rim.visible = strip.visible = stand.visible = lens.visible = challenge.active();
+                const auto zone = pulseZones[i];
+                const Vec3 tint = target == zone ? challenge.lampTint(zone) : Vec3{0.025f,0.050f,0.065f};
+                strip.tint = lens.tint = tint;
+                if (target == zone) {
+                    auto origin = stand.transform.position;
+                    origin[1] += pedestalLensHeight;
+                    world.localLights[pedestalLight] = {
+                        .position = origin, .color = tint, .intensity = 4.0f, .range = 3.5f,
+                    };
+                }
+            }
+        }
+        const bool playing = challenge.active();
+        if (!benchmark && !playing && !togglingChallenge && input.changeViewPressed) {
             onDeck = !onDeck;
         }
         auto& camera = onDeck ? deck : overview;
         if (benchmark) {
             measurement.updateCamera(camera);
-        } else if (onDeck) {
+        } else if (!playing && !togglingChallenge && onDeck) {
             walkDeck(camera, input);
-        } else {
+        } else if (!playing && !togglingChallenge) {
             camera.update(input);
             camera.x = std::clamp(camera.x, -roomHalfWidth + 0.27f, roomHalfWidth - 0.27f);
             camera.y = std::clamp(camera.y, 0.35f, roomHeight - 0.34f);
             camera.z = std::clamp(camera.z, roomBack + 0.28f, roomEntry - 0.47f);
         }
-        world.camera.view = camera.view();
+        const auto& eye = playing ? pulseCamera : camera;
+        world.camera.view = eye.view();
 
-        if (onDeck && input.interactPressed && std::abs(camera.x) < 1.05f &&
+        if (!playing && !togglingChallenge && onDeck && input.interactPressed && std::abs(camera.x) < 1.05f &&
             camera.z > 2.23f && camera.z < 3.57f) {
             powered = !powered;
             pulsePhase = 0.0f;
         }
-        if (!benchmark && input.flashlightPressed) {
-            flashlight = !flashlight;
+        if (!benchmark && !togglingChallenge && input.flashlightPressed) {
+            auto& enabled = playing ? challengeFlashlight : flashlight;
+            enabled = !enabled;
         }
         const float deckBlend = benchmark
             ? std::clamp((measurement.seconds - 18.0f) / 12.0f, 0.0f, 1.0f)
-            : static_cast<float>(onDeck);
+            : static_cast<float>(onDeck || playing);
         fullPower[flashlightLight] = std::lerp(32.0f, 4.5f, deckBlend);
 
         const float dt = input.deltaSeconds;
         if (enclosed) roomSeconds += dt;
-        power = std::lerp(power, powered ? 1.0f : 0.0f, 1.0f - std::exp(-3.0f * dt));
+        const float targetPower = playing ? challenge.pumpPower() : static_cast<float>(powered);
+        power = std::lerp(power, targetPower, 1.0f - std::exp(-3.0f * dt));
         if (power < 0.001f) {
             power = 0.0f;
         }
@@ -837,7 +962,8 @@ bool runPumpStation(bool benchmark) {
         for (std::size_t index = 0; index < rotorAngles.size(); ++index) {
             rotorAngles[index] = std::remainder(rotorAngles[index] + rotorSpeeds[index] * power * dt, turn);
             world.instances[firstRotor + index].transform.rotation[2] = rotorAngles[index];
-            world.instances[firstLamp + index].tint = powered ? statusColor : inactiveLensColor;
+            auto& tint = world.instances[firstLamp + index].tint;
+            tint = playing ? challenge.lampTint(pulseZones[index]) : powered ? statusColor : inactiveLensColor;
         }
         for (const auto index : {portWorkLight, starboardWorkLight}) {
             world.localLights[index].intensity = power * fullPower[index];
@@ -846,15 +972,17 @@ bool runPumpStation(bool benchmark) {
             (1.0f - power) * warningPulse * fullPower[warningBeacon];
         world.light.intensity = std::lerp(enclosed ? 0.10f : 0.24f, defaultOverhead.intensity, power);
 
-        const float pitchCos = std::cos(camera.pitch);
-        inspectionLight.position = {camera.x, camera.y, camera.z};
-        inspectionLight.direction = {std::sin(camera.yaw) * pitchCos, -std::sin(camera.pitch),
-                                     -std::cos(camera.yaw) * pitchCos};
-        inspectionLight.range = onDeck ? 17.0f : 34.0f;
-        inspectionLight.intensity = flashlight ? fullPower[flashlightLight] : 0.0f;
+        const float pitchCos = std::cos(eye.pitch);
+        inspectionLight.position = {eye.x + 0.33f * std::cos(eye.yaw), eye.y - 0.19f,
+                                    eye.z + 0.33f * std::sin(eye.yaw)};
+        inspectionLight.direction = {std::sin(eye.yaw) * pitchCos, -std::sin(eye.pitch),
+                                     -std::cos(eye.yaw) * pitchCos};
+        inspectionLight.range = onDeck || playing ? 17.0f : 34.0f;
+        inspectionLight.intensity = (playing ? challengeFlashlight : flashlight) ? fullPower[flashlightLight] : 0.0f;
     };
     const auto overlay = [&](float fps, bool panelOpen, bool mouseCaptured, FrameControls& controls) {
         lightControls.draw(scene, fps, panelOpen, mouseCaptured, controls);
+        challenge.drawHud(pulseCamera, panelOpen, mouseCaptured);
         lightControls.apply(scene, fullPower, defaultOverhead.intensity, fluorescentOutput(roomSeconds));
         const auto tintLens = [&](std::size_t instance, PumpLight index) {
             const auto& light = scene.localLights[index];

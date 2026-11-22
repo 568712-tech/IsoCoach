@@ -13,20 +13,21 @@ struct DrawConstants {
 static_assert(offsetof(DrawConstants, normalColumns) == 64);
 static_assert(sizeof(DrawConstants) == 112);
 
-class ColorPipeline {
+class ScenePipeline {
 public:
-    ColorPipeline(const Context& context, VkFormat colorFormat, VkFormat depthFormat,
+    // VK_FORMAT_UNDEFINED selects the depth-only shadow pass.
+    ScenePipeline(const Context& context, VkFormat colorFormat, VkFormat depthFormat,
                   VkDescriptorSetLayout sceneLayout, VkDescriptorSetLayout materialLayout);
-    ~ColorPipeline();
+    ~ScenePipeline();
 
-    ColorPipeline(const ColorPipeline&) = delete;
-    ColorPipeline& operator=(const ColorPipeline&) = delete;
+    ScenePipeline(const ScenePipeline&) = delete;
+    ScenePipeline& operator=(const ScenePipeline&) = delete;
 
     VkPipeline handle{};
     VkPipelineLayout layout() const { return layout_; }
 
 private:
-    explicit ColorPipeline(const Context& context) : context_(context) {}
+    explicit ScenePipeline(const Context& context) : context_(context) {}
     const Context& context_;
     VkPipelineLayout layout_{};
 };

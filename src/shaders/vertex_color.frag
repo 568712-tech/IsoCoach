@@ -11,6 +11,7 @@ layout(location = 3) in vec2 fragUV;
 layout(location = 4) in vec4 worldTangent;
 layout(location = 0) out vec4 outColor;
 
+layout(set = 0, binding = 2) uniform sampler2D spotlightDepth;
 layout(set = 1, binding = 0) uniform sampler2D baseMap;
 layout(set = 1, binding = 1) uniform sampler2D normalMap;
 layout(set = 1, binding = 2) uniform sampler2D metallicRoughnessMap;
@@ -23,6 +24,22 @@ layout(std140, set = 1, binding = 5) uniform MaterialUniforms {
 } material;
 
 const float pi = 3.14159265;
+
+float shadowVisibility(vec3 geometricNormal) {
+    vec4 clip = scene.shadowViewProjection * vec4(worldPosition + 0.018 * geometricNormal, 1.0);
+    if (clip.w <= 0.0) return 1.0;
+    vec3 ndc = clip.xyz / clip.w;
+    if (any(greaterThan(abs(ndc.xy), vec2(1.0))) || ndc.z <= 0.0 || ndc.z >= 1.0) return 1.0;
+    vec4 depths = textureGather(spotlightDepth, ndc.xy * 0.5 + 0.5);
+    return dot(step(vec4(ndc.z), depths), vec4(0.25));
+}
+
+vec3 outputColor(vec3 linearColor) {
+    if (scene.renderOptions.z == 0) return linearColor;
+    vec3 color = clamp(linearColor, 0.0, 1.0);
+    return mix(1.055 * pow(color, vec3(1.0 / 2.4)) - 0.055, 12.92 * color,
+               lessThanEqual(color, vec3(0.0031308)));
+}
 
 vec3 brdf(vec3 color, vec3 n, vec3 v, vec3 l, float metal, float rough) {
     float NoL = max(dot(n, l), 0.0);
@@ -43,8 +60,9 @@ vec3 brdf(vec3 color, vec3 n, vec3 v, vec3 l, float metal, float rough) {
     return (diffuse + specular) * NoL;
 }
 
-vec3 localContribution(LocalLight light, vec3 color, vec3 normal, vec3 viewDirection,
+vec3 localContribution(int index, vec3 color, vec3 normal, vec3 geometricNormal, vec3 viewDirection,
                        bool pbr, float metal, float rough) {
+    LocalLight light = scene.localLights[index];
     vec3 toLight = light.positionAndRange.xyz - worldPosition;
     float distanceSquared = dot(toLight, toLight);
     float range = light.positionAndRange.w;
@@ -64,6 +82,9 @@ vec3 localContribution(LocalLight light, vec3 color, vec3 normal, vec3 viewDirec
         float angle = dot(-lightDirection, light.directionAndInnerCone.xyz);
         attenuation *= smoothstep(outer, light.directionAndInnerCone.w, angle);
     }
+    if (index == scene.renderOptions.x && attenuation > 0.0) {
+        attenuation *= shadowVisibility(geometricNormal);
+    }
     if (pbr) {
         return pi * light.colorAndOuterCone.rgb * attenuation *
                brdf(color, normal, viewDirection, lightDirection, metal, rough);
@@ -82,11 +103,14 @@ void main() {
     vec3 toEye = scene.eyeAndFogDensity.xyz - worldPosition;
     float eyeDistanceSquared = dot(toEye, toEye);
     float normalLengthSquared = dot(worldNormal, worldNormal);
+    vec3 normal = vec3(0.0);
+    vec3 geometricNormal = normal;
+    float rough = 1.0;
     if (normalLengthSquared > 0.0) {
-        vec3 normal = worldNormal * inversesqrt(normalLengthSquared);
+        normal = worldNormal * inversesqrt(normalLengthSquared);
+        geometricNormal = normal;
         vec3 viewDirection = toEye * inversesqrt(max(eyeDistanceSquared, 0.00001));
         float metal = 0.0;
-        float rough = 1.0;
         if (pbr) {
             vec3 tangent = worldTangent.xyz - dot(worldTangent.xyz, normal) * normal;
             if (material.flags.z != 0u && dot(tangent, tangent) > 0.00001) {
@@ -117,9 +141,11 @@ void main() {
             float diffuse = max(dot(normal, scene.directionAndAmbient.xyz), 0.0);
             color *= scene.directionAndAmbient.w + diffuse * scene.directionalColor.rgb;
         }
-        for (int i = 0; i < int(scene.fogColorAndLightCount.w); ++i) {
-            color += localContribution(scene.localLights[i], base, normal, viewDirection,
-                                       pbr, metal, rough);
+        if (scene.renderOptions.y == 0) {
+            for (int i = 0; i < int(scene.fogColorAndLightCount.w); ++i) {
+                color += localContribution(i, base, normal, geometricNormal, viewDirection,
+                                           pbr, metal, rough);
+            }
         }
     }
     if (pbr) {
@@ -135,5 +161,12 @@ void main() {
     }
     float density = scene.eyeAndFogDensity.w;
     float visibility = exp(-density * density * eyeDistanceSquared);
-    outColor = vec4(mix(scene.fogColorAndLightCount.rgb, color, visibility), 1.0);
+    vec3 result = mix(scene.fogColorAndLightCount.rgb, color, visibility);
+    switch (scene.renderOptions.y) {
+        case 1: result = 0.5 + 0.5 * normal; break;
+        case 2: result = vec3(rough); break;
+        case 3: result = vec3(1.0 - clamp(1.0 / (20.0 * gl_FragCoord.w), 0.0, 1.0)); break;
+        case 4: result = vec3(scene.renderOptions.x >= 0 ? shadowVisibility(geometricNormal) : 1.0); break;
+    }
+    outColor = vec4(outputColor(result), 1.0);
 }

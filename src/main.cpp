@@ -21,8 +21,7 @@ int main(int argc, char** argv) {
         }
         return diver::samples::runPumpStation(benchmark) ? 0 : 1;
     } catch (const std::exception& error) {
-        std::fprintf(stderr, "Diver: %s\n",
-            error.what());
+        std::fprintf(stderr, "Diver: %s\n", error.what());
         return 1;
     }
 }

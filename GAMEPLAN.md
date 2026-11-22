@@ -199,7 +199,7 @@ Populate a `Scene` with a camera, lights, and model instances. `Engine::run` sam
 - Use a right-handed coordinate system with +X right, +Y up, and camera-local −Z forward. Use meters for distances and radians for angles. Matrices are column-major and act on column vectors.
 - Instance transforms apply scale, Z rotation, X rotation, Y rotation, then translation. Scales must be positive. The camera stores a world-to-view matrix, and the perspective projection maps depth to [0, 1] and flips Y for the Vulkan viewport.
 - Author outward-facing triangles counterclockwise when viewed from the front. Normals and tangent XYZ are local-space unit vectors, with the tangent orthogonal to the normal. Tangent W is +1 or −1 and reconstructs the bitangent as `cross(normal, tangent.xyz) * tangent.w`. A zero tangent denotes a missing tangent. A zero normal bypasses directional shading in the current pipeline.
-- Author vertex colors and material RGB factors in linear space. Store RGBA8 texels in row order from the upper left, with UV (0, 0) at the upper left. Encode color textures as sRGB and data textures as linear. Alpha is linear. The preferred sRGB swapchain encodes linear shader output for SDR presentation. The existing UNORM fallback writes the shader values directly.
+- Author vertex colors and material RGB factors in linear space. Store RGBA8 texels in row order from the upper left, with UV (0, 0) at the upper left. Encode color textures as sRGB and data textures as linear. Alpha is linear. The preferred sRGB swapchain encodes linear shader output for SDR presentation. The UNORM fallback applies the sRGB transfer function to the forward pass and clear color.
 
 ### Recorded verification
 
@@ -281,7 +281,7 @@ The cooker emits a versioned `.diver` file and adjacent `.manifest` with the inp
 
 The cooker uses the vendored stb_image and stb_dxt headers (MIT or public domain, revision `28d546d5eb77d4585506a20480f4de2e706dff4c`). The offline mip filter averages sRGB textures in linear light and renormalizes normal-map vectors. Opaque color and scalar maps use high-quality BC1 with an RGBA8 fallback. Normal maps use linear RGBA8 to preserve vector detail. The metallic-roughness map uses green for roughness and blue for metallic. Occlusion uses red and can share the same image as metallic-roughness. Emissive and base-color textures use sRGB. The cooker respects glTF filters and wrap modes, supports `--no-mips` and `--no-compression`, and rejects textures over `--max-dimension` or an aggregate `--budget-mib` that includes the RGBA8 fallback. The default limits are 4096 pixels per dimension and 512 MiB per archive. Vulkan checks BC support and actual resident allocation sizes, with the same 512 MiB limit across the renderer.
 
-The default station uses the same pump assembly in both pump positions. `assets/source/pump_station.gltf` contains the assembly and material swatches for the procedural station meshes. The station shares six sets of 1024 × 1024 base-color and normal maps with 512 × 512 packed occlusion, roughness, and metallic maps. The status, work, and warning lights share a 512 × 512 diffuser texture and use their existing per-instance light colors. Launch `Diver` for the station. Tab switches between overview and deck, E toggles power at the console, F toggles the flashlight, and F1 opens the existing controls.
+The default station uses the same pump assembly in both pump positions. `assets/source/pump_station.gltf` contains the assembly and material swatches for the procedural station meshes. The station shares six sets of 1024 × 1024 base-color and normal maps with 512 × 512 packed occlusion, roughness, and metallic maps. The status, work, and warning lights share a 512 × 512 diffuser texture and use their existing per-instance light colors. Launch `Diver` for the station. V switches between overview and deck, E toggles power at the deck console, F toggles the flashlight, and F1 opens the controls. Tab opens Pump Pulse.
 
 ## Milestone 5: Scale scene submission and GPU resource binding
 
@@ -339,7 +339,17 @@ Do not attempt to add every modern rendering technique at once. Each pass adds r
 
 ### Lighting progress
 
-Textured metallic-roughness materials use a GGX specular term with the existing directional and local lights. The forward fragment shader applies a highlight shoulder to these materials before fog and sRGB output. The station keeps its existing light controls and light layout. Shadow maps, image-based lighting, and material debug views remain open.
+Textured metallic-roughness materials use a GGX specular term with the existing directional and local lights. The forward fragment shader applies a highlight shoulder before fog and SDR output. The station flashlight is a shadow-casting spotlight offset from the viewer so nearby equipment visibly occludes its beam. The renderer uses the first active shadow-enabled spotlight with an outer cone narrower than 180 degrees. Each fenced frame slot owns a 1024 × 1024 sampleable depth image. The depth pass culls against the light frustum, batches by mesh, and applies raster depth bias. The forward pass filters four depth samples and applies the result to that spotlight.
+
+Use **F1 → Lighting → Render view** to inspect normals, roughness, camera depth, or shadow visibility. Use **F** to compare the flashlight on and off. `Diver --station-benchmark` reports shadow-pass GPU p95 and peak shadow draw count alongside the forward draw count and frame timings. The shadow targets occupy 8 MiB of texel storage in total with D32 depth. Image-based lighting, transparency, and other image-quality experiments remain subject to the needs of the target scene.
+
+### Recorded verification
+
+The 90-second 1920 × 1080 Release benchmark with shadows enabled recorded 19,198 intervals on the RTX 5060 Laptop GPU with driver 621.01 and a 240 Hz display. The p95 values were 4.492 ms queued-present interval, 0.115 ms CPU, 0.425 ms total GPU, and 0.023 ms shadow pass GPU. Peaks were 12 visible objects, 33 parts, 12 materials, 22 forward draws, 22 shadow draws, and 39,013,888 texture allocation bytes. Acceptance on the minimum-spec hardware with the target-scale scene remains open.
+
+Ninja and Visual Studio 2022 Debug and Release built identical cooked station archives. All four ran the 360-interval reference from outside the checkout and reported two draws, three visible parts, and 32 triangles. A synchronization-validated Debug run rendered 258 visible objects and 264 parts in 44 draws, exercised RGBA8 texture upload and descriptor pool growth, and survived two resizes. The cooker and resource checks passed for deterministic output, dimensions and budgets, malformed inputs, stable handles, and transforms.
+
+Desktop captures verified all four inspection views. The shadow visibility view showed equipment occlusion with the flashlight on and cleared when it switched off.
 
 ## Milestone 7: Complete the minimum game runtime
 
@@ -359,6 +369,12 @@ Add systems in response to the chosen game:
 Avoid implementing a general scripting language, editor, or plugin framework before a concrete workflow requires it.
 
 **Completion criteria:** A small game loop can load a scene, accept player input, update gameplay, render, and shut down cleanly.
+
+### Pump Pulse minigame
+
+Press **Tab** in the station demo to enter Pump Pulse. Select Easy, Standard, or Hard in the menu, or use **1**, **2**, or **3**. Standard is selected by default. Click **Start calibration** or press **Space** to capture the mouse and begin. Use **WASD** or the arrow keys to walk around the room. Follow the HUD and the highlighted floor ring to the active pump zone. Travel between pumps is untimed. Press **E** inside the ring to start a pulse.
+
+Clear rounds 1–3 at the right pedestal and rounds 4–6 at the left. Press **E** to begin at each pedestal. The next round at the same pedestal starts automatically after a short countdown. Each round randomly chooses **left click** or **right click**. The HUD reveals the button when the pulse starts, and the pedestal changes from green to blue for left click or amber for right click. The click quota rises by one each round. Easy requires 5–10 clicks in 3 seconds with a 1.25-second countdown. Standard requires 6–11 clicks in 2.5 seconds with a 0.95-second countdown. Hard requires 8–13 clicks in 2 seconds with a 0.65-second countdown. Clicking during rest or a countdown, or using the wrong button during a pulse, immediately restarts calibration from round one. A missed quota or a step outside the ring lets you retry that round. Press **R** to restart at the selected difficulty. Tab returns to the demo while keeping your position and progress. The timer pauses in F1 settings or when the mouse is released.
 
 ## Milestone 8: Make content iteration and performance routine
 

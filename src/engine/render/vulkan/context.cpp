@@ -101,7 +101,9 @@ VkFormat chooseDepthFormat(VkPhysicalDevice device) {
     for (const VkFormat format : {VK_FORMAT_D32_SFLOAT, VK_FORMAT_D16_UNORM}) {
         VkFormatProperties properties{};
         vkGetPhysicalDeviceFormatProperties(device, format, &properties);
-        if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+        constexpr auto required = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                                  VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+        if ((properties.optimalTilingFeatures & required) == required) {
             return format;
         }
     }
@@ -222,7 +224,7 @@ Context::Context(const Window& window) : Context() {
         }
         const auto candidateDepth = chooseDepthFormat(candidate);
         if (candidateDepth == VK_FORMAT_UNDEFINED) {
-            SDL_Log("Skipping Vulkan device %s: no D32_SFLOAT or D16_UNORM depth attachment",
+            SDL_Log("Skipping Vulkan device %s: no sampleable D32_SFLOAT or D16_UNORM depth attachment",
                     properties.deviceName);
             continue;
         }

@@ -192,6 +192,11 @@ void LightControls::draw(const Scene& scene, float fps, bool panelOpen, bool mou
         }
         if (panelOpen && ImGui::BeginTabBar("Station settings")) {
             if (ImGui::BeginTabItem("Lighting")) {
+                constexpr const char* views[]{"Shaded", "Normals", "Roughness", "Camera depth", "Shadow visibility"};
+                ImGui::TextUnformatted("Render view");
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::Combo("##renderView", &renderView_, views, IM_ARRAYSIZE(views));
+                ImGui::Separator();
                 drawLighting(scene);
                 ImGui::EndTabItem();
             }
@@ -217,7 +222,6 @@ void LightControls::draw(const Scene& scene, float fps, bool panelOpen, bool mou
                 ImGui::TextUnformatted("WASD / Arrows   Move");
                 ImGui::TextUnformatted("Click scene     Capture mouse");
                 ImGui::TextUnformatted("Esc             Release mouse");
-                ImGui::TextUnformatted("Tab             Deck / Overview");
                 ImGui::TextUnformatted("E               Console power");
                 ImGui::TextUnformatted("F               Flashlight");
                 ImGui::EndTabItem();
@@ -274,6 +278,7 @@ void LightControls::drawLighting(const Scene& scene) {
 
 void LightControls::apply(Scene& scene, const std::array<float, localLightCount>& fullPower,
                           float overheadFullPower, float overheadOutput) const {
+    scene.atmosphere.view = static_cast<RenderView>(renderView_);
     for (std::size_t index = 0; index < localLightCount; ++index) {
         auto& light = scene.localLights[index];
         const auto& settings = settings_[index];

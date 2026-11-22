@@ -24,6 +24,8 @@ namespace {
 using namespace vulkan;
 
 constexpr std::size_t framesInFlight = 2;
+constexpr uint32_t queriesPerFrame = 3;
+constexpr VkExtent2D shadowExtent{1024, 1024};
 constexpr uint64_t acquireTimeoutNs = 100'000'000;
 using Clock = std::chrono::steady_clock;
 std::atomic<uint64_t> nextRendererId{1};
@@ -79,17 +81,23 @@ struct alignas(16) SceneUniforms {
     float fogColorAndLightCount[4];
     float directionalColor[4];
     GpuLocalLight localLights[maxLocalLights];
+    Mat4 shadowViewProjection;
+    int32_t renderOptions[4];
 };
 
-static_assert(maxLocalLights == 5);
+static_assert(maxLocalLights == 6);
 static_assert(sizeof(GpuLocalLight) == 48);
 static_assert(offsetof(SceneUniforms, localLights) == 128);
-static_assert(sizeof(SceneUniforms) == 368);
+static_assert(offsetof(SceneUniforms, shadowViewProjection) == 416);
+static_assert(sizeof(SceneUniforms) == 496);
 
 SceneUniforms makeSceneUniforms(const Camera& camera, float aspect, const DirectionalLight& light,
                                 const std::array<LocalLight, maxLocalLights>& localLights,
-                                const Atmosphere& atmosphere) {
+                                const Atmosphere& atmosphere, bool encodeSrgb) {
     SceneUniforms uniforms{};
+    uniforms.renderOptions[0] = -1;
+    uniforms.renderOptions[1] = static_cast<int32_t>(atmosphere.view);
+    uniforms.renderOptions[2] = encodeSrgb;
     uniforms.viewProjection = Mat4::perspective(camera.verticalFov, aspect,
                                                  camera.nearPlane, camera.farPlane) * camera.view;
     const auto& direction = light.towardLight;
@@ -134,6 +142,19 @@ SceneUniforms makeSceneUniforms(const Camera& camera, float aspect, const Direct
             if (spotlight) {
                 gpu.directionAndInnerCone[axis] = local.direction[axis] / directionLength;
             }
+        }
+        constexpr float shadowNear = 0.08f;
+        const float cone = gpu.colorAndOuterCone[3];
+        if (uniforms.renderOptions[0] == -1 && local.castsShadow && cone > 0.0f &&
+            local.range > shadowNear && std::isfinite(local.range)) {
+            const auto& d = gpu.directionAndInnerCone;
+            const float yaw = std::atan2(d[0], -d[2]);
+            const float pitch = std::atan2(-d[1], std::hypot(d[0], d[2]));
+            const auto& p = local.position;
+            uniforms.shadowViewProjection = Mat4::perspective(2.0f * std::acos(cone), 1.0f,
+                shadowNear, local.range) * Mat4::rotationX(pitch) * Mat4::rotationY(yaw) *
+                Mat4::translation(-p[0], -p[1], -p[2]);
+            uniforms.renderOptions[0] = static_cast<int32_t>(count - 1);
         }
     }
     uniforms.fogColorAndLightCount[3] = static_cast<float>(count);
@@ -215,6 +236,8 @@ struct Frame {
     VkDeviceSize objectCapacity{};
     VkDescriptorSet sceneSet{};
     bool hasTimestamps{};
+    bool hadShadowPass{};
+    bool shadowInitialized{};
 };
 
 struct Bounds {
@@ -267,7 +290,8 @@ constexpr VkImageLayout depthLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_O
 
 class DepthTarget {
 public:
-    DepthTarget(const Context& context, VkExtent2D extent, std::size_t frame) : DepthTarget(context) {
+    DepthTarget(const Context& context, VkExtent2D extent, const std::string& label, bool sampled = false)
+        : DepthTarget(context) {
         auto imageInfo = info<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
         imageInfo.imageType = VK_IMAGE_TYPE_2D;
         imageInfo.format = context.depthFormat;
@@ -277,6 +301,7 @@ public:
         imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
         imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
         imageInfo.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        if (sampled) imageInfo.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
         VmaAllocationCreateInfo allocationInfo{};
         allocationInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
         check(vmaCreateImage(context.allocator, &imageInfo, &allocationInfo,
@@ -289,7 +314,6 @@ public:
         viewInfo.subresourceRange = depthRange;
         check(context.vk.vkCreateImageView(context.device, &viewInfo, nullptr, &view),
               "Create depth image view");
-        const std::string label = "Frame " + std::to_string(frame) + " depth";
         context.name(VK_OBJECT_TYPE_IMAGE, image, label.c_str());
         context.name(VK_OBJECT_TYPE_IMAGE_VIEW, view, (label + " view").c_str());
     }
@@ -347,6 +371,7 @@ struct Renderer::Impl {
         context.vk.vkDestroyCommandPool(context.device, commandPool, nullptr);
         context.vk.vkDestroyQueryPool(context.device, timestampPool, nullptr);
         pipeline.reset();
+        shadowPipeline.reset();
         for (const auto pool : materialPools) {
             context.vk.vkDestroyDescriptorPool(context.device, pool, nullptr);
         }
@@ -355,6 +380,7 @@ struct Renderer::Impl {
             context.vk.vkDestroySampler(context.device, entry.second, nullptr);
         }
         context.vk.vkDestroyDescriptorPool(context.device, scenePool, nullptr);
+        context.vk.vkDestroySampler(context.device, shadowSampler, nullptr);
         context.vk.vkDestroyDescriptorSetLayout(context.device, sceneLayout, nullptr);
     }
 
@@ -430,23 +456,29 @@ struct Renderer::Impl {
 
     void initializeSceneUniforms() {
         const auto& vk = context.vk;
+        auto sampler = info<VkSamplerCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
+        sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        check(vk.vkCreateSampler(context.device, &sampler, nullptr, &shadowSampler),
+              "Create spotlight shadow sampler");
         const VkDescriptorSetLayoutBinding bindings[]{
             {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
              VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr}};
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
         auto layoutInfo = info<VkDescriptorSetLayoutCreateInfo>(
             VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
-        layoutInfo.bindingCount = 2;
+        layoutInfo.bindingCount = static_cast<uint32_t>(std::size(bindings));
         layoutInfo.pBindings = bindings;
         check(vk.vkCreateDescriptorSetLayout(context.device, &layoutInfo, nullptr, &sceneLayout),
               "Create scene descriptor layout");
 
         const VkDescriptorPoolSize sizes[]{
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, framesInFlight},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, framesInFlight}};
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, framesInFlight},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, framesInFlight}};
         auto poolInfo = info<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
         poolInfo.maxSets = framesInFlight;
-        poolInfo.poolSizeCount = 2;
+        poolInfo.poolSizeCount = static_cast<uint32_t>(std::size(sizes));
         poolInfo.pPoolSizes = sizes;
         check(vk.vkCreateDescriptorPool(context.device, &poolInfo, nullptr, &scenePool),
               "Create scene descriptor pool");
@@ -463,8 +495,10 @@ struct Renderer::Impl {
 
         for (std::size_t index = 0; index < frames.size(); ++index) {
             auto& frame = frames[index];
-            const std::string label = "Frame " + std::to_string(index) + " scene uniforms";
-            frame.sceneUniforms = std::make_unique<Buffer>(context, label.c_str(),
+            const std::string label = "Frame " + std::to_string(index);
+            shadowTargets[index] = std::make_unique<DepthTarget>(context, shadowExtent,
+                label + " spotlight shadow map", true);
+            frame.sceneUniforms = std::make_unique<Buffer>(context, (label + " scene uniforms").c_str(),
                 sizeof(SceneUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO,
                 VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
                 VMA_ALLOCATION_CREATE_MAPPED_BIT);
@@ -476,11 +510,20 @@ struct Renderer::Impl {
             write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
             write.pBufferInfo = &buffer;
             vk.vkUpdateDescriptorSets(context.device, 1, &write, 0, nullptr);
+            const VkDescriptorImageInfo shadow{shadowSampler, shadowTargets[index]->view,
+                                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            write.dstBinding = 2;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            write.pBufferInfo = nullptr;
+            write.pImageInfo = &shadow;
+            vk.vkUpdateDescriptorSets(context.device, 1, &write, 0, nullptr);
         }
     }
 
     void initialize() {
         initializeSceneUniforms();
+        shadowPipeline = std::make_unique<ScenePipeline>(context, VK_FORMAT_UNDEFINED,
+            context.depthFormat, sceneLayout, VK_NULL_HANDLE);
         VkPhysicalDeviceProperties properties{};
         vkGetPhysicalDeviceProperties(context.physicalDevice, &properties);
         maxObjectBytes = properties.limits.maxStorageBufferRange;
@@ -494,7 +537,7 @@ struct Renderer::Impl {
             timestampMask = UINT64_MAX >> (64 - bits);
             auto queries = info<VkQueryPoolCreateInfo>(VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO);
             queries.queryType = VK_QUERY_TYPE_TIMESTAMP;
-            queries.queryCount = 2 * framesInFlight;
+            queries.queryCount = queriesPerFrame * framesInFlight;
             check(context.vk.vkCreateQueryPool(context.device, &queries, nullptr, &timestampPool),
                   "Create frame timestamp queries");
             context.name(VK_OBJECT_TYPE_QUERY_POOL, timestampPool, "Frame timing queries");
@@ -625,10 +668,11 @@ struct Renderer::Impl {
         }
         decltype(depthTargets) replacementDepth;
         for (std::size_t index = 0; index < replacementDepth.size(); ++index) {
-            replacementDepth[index] = std::make_unique<DepthTarget>(context, replacement->extent, index);
+            replacementDepth[index] = std::make_unique<DepthTarget>(context, replacement->extent,
+                "Frame " + std::to_string(index) + " depth");
         }
         if (!swapchain || swapchain->format != replacement->format) {
-            pipeline = std::make_unique<ColorPipeline>(context, replacement->format,
+            pipeline = std::make_unique<ScenePipeline>(context, replacement->format,
                                                        context.depthFormat, sceneLayout, materialLayout);
             if (overlayContext) {
                 configureOverlay(replacement->format);
@@ -640,7 +684,7 @@ struct Renderer::Impl {
         return true;
     }
 
-    void prepareObjects(Frame& frame, std::span<const MeshDraw> draws, const Mat4& viewProjection,
+    void prepareObjects(Frame& frame, std::span<const MeshDraw> draws, const SceneUniforms& uniforms,
                         RenderStats& stats) {
         visible.clear();
         visibleIds.clear();
@@ -648,7 +692,7 @@ struct Renderer::Impl {
         batches.clear();
         for (const auto& draw : draws) {
             const auto& mesh = meshes[draw.mesh.index_];
-            if (!intersectsFrustum(viewProjection * draw.model, mesh.bounds)) continue;
+            if (!intersectsFrustum(uniforms.viewProjection * draw.model, mesh.bounds)) continue;
             visible.push_back(&draw);
             visibleIds.push_back(draw.objectIndex);
             stats.triangles += (mesh.indexCount ? mesh.indexCount : mesh.vertexCount) / 3;
@@ -661,8 +705,6 @@ struct Renderer::Impl {
         };
         std::ranges::sort(visible, {}, key);
         std::optional<std::size_t> lastMaterial;
-        const auto required = std::max<std::size_t>(visible.size(), 1) * sizeof(DrawConstants);
-        if (required > maxObjectBytes) throw std::runtime_error("Visible objects exceed device storage buffer limit");
         for (const auto* draw : visible) {
             const auto material = draw->material.value_or(0);
             const auto mesh = draw->mesh.index_;
@@ -677,6 +719,29 @@ struct Renderer::Impl {
             objects.push_back(makeDrawConstants(*draw));
         }
         stats.draws = batches.size();
+        shadowBatches.clear();
+        if (uniforms.renderOptions[0] >= 0) {
+            // Inspect all submitted parts. Offscreen geometry can still occlude the light.
+            visible.clear();
+            for (const auto& draw : draws) {
+                if (intersectsFrustum(uniforms.shadowViewProjection * draw.model,
+                                      meshes[draw.mesh.index_].bounds)) {
+                    visible.push_back(&draw);
+                }
+            }
+            std::ranges::sort(visible, {}, [](const MeshDraw* draw) { return draw->mesh.index_; });
+            for (const auto* draw : visible) {
+                const auto mesh = draw->mesh.index_;
+                if (shadowBatches.empty() || shadowBatches.back().mesh != mesh) {
+                    shadowBatches.push_back({mesh, 0, static_cast<uint32_t>(objects.size()), 0});
+                }
+                ++shadowBatches.back().instances;
+                objects.push_back(DrawConstants{.model = draw->model, .normalColumns = {}});
+            }
+        }
+        stats.shadowDraws = shadowBatches.size();
+        const auto required = std::max<std::size_t>(objects.size(), 1) * sizeof(DrawConstants);
+        if (required > maxObjectBytes) throw std::runtime_error("Visible objects exceed device storage buffer limit");
         if (required > frame.objectCapacity) {
             const auto capacity = std::min(maxObjectBytes, std::max<VkDeviceSize>(
                 required, std::max<VkDeviceSize>(4096, frame.objectCapacity * 2)));
@@ -699,18 +764,87 @@ struct Renderer::Impl {
         }
     }
 
+    void drawBatch(VkCommandBuffer commands, const Batch& batch) const {
+        const auto& vk = context.vk;
+        const auto& mesh = meshes[batch.mesh];
+        constexpr VkDeviceSize offset = 0;
+        vk.vkCmdBindVertexBuffers(commands, 0, 1, &mesh.geometry.handle, &offset);
+        if (mesh.indexCount > 0) {
+            vk.vkCmdBindIndexBuffer(commands, mesh.geometry.handle, mesh.indexOffset, VK_INDEX_TYPE_UINT32);
+            vk.vkCmdDrawIndexed(commands, mesh.indexCount, batch.instances, 0, 0, batch.firstInstance);
+        } else {
+            vk.vkCmdDraw(commands, mesh.vertexCount, batch.instances, 0, batch.firstInstance);
+        }
+    }
+
+    void recordShadow(const Frame& frame, bool enabled) const {
+        if (!enabled && frame.shadowInitialized) return;
+        const auto& vk = context.vk;
+        const auto commands = frame.commands;
+        const auto& target = *shadowTargets[frameIndex];
+        auto barrier = info<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
+        barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = target.image;
+        barrier.subresourceRange = depthRange;
+        auto dependency = info<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+        dependency.imageMemoryBarrierCount = 1;
+        dependency.pImageMemoryBarriers = &barrier;
+        if (enabled) {
+            context.beginLabel(commands, "Spotlight shadows");
+            barrier.newLayout = depthLayout;
+            barrier.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                                   VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+            barrier.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            vk.vkCmdPipelineBarrier2(commands, &dependency);
+
+            auto depth = info<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+            depth.imageView = target.view;
+            depth.imageLayout = depthLayout;
+            depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            depth.clearValue.depthStencil = {1.0f, 0};
+            auto rendering = info<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
+            rendering.renderArea = {{0, 0}, shadowExtent};
+            rendering.layerCount = 1;
+            rendering.pDepthAttachment = &depth;
+            vk.vkCmdBeginRendering(commands, &rendering);
+            vk.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline->handle);
+            const VkViewport viewport{0, 0, static_cast<float>(shadowExtent.width),
+                                      static_cast<float>(shadowExtent.height), 0, 1};
+            vk.vkCmdSetViewport(commands, 0, 1, &viewport);
+            vk.vkCmdSetScissor(commands, 0, 1, &rendering.renderArea);
+            vk.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                shadowPipeline->layout(), 0, 1, &frame.sceneSet, 0, nullptr);
+            for (const auto& batch : shadowBatches) drawBatch(commands, batch);
+            vk.vkCmdEndRendering(commands);
+            barrier.srcStageMask = barrier.dstStageMask;
+            barrier.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            barrier.oldLayout = depthLayout;
+        }
+        barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        barrier.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        barrier.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        vk.vkCmdPipelineBarrier2(commands, &dependency);
+        if (enabled) context.endLabel(commands);
+    }
+
     void record(const Frame& frame, const SwapchainImage& image, const DepthTarget& depthTarget,
-                const Atmosphere& atmosphere,
-                ImDrawData* overlay) const {
+                const Atmosphere& atmosphere, bool shadows, bool encodeSrgb, ImDrawData* overlay) const {
         const auto& vk = context.vk;
         const auto commands = frame.commands;
         beginCommands(context, commands);
-        const auto query = static_cast<uint32_t>(2 * frameIndex);
+        const auto query = static_cast<uint32_t>(queriesPerFrame * frameIndex);
         if (timestampPool) {
-            vk.vkCmdResetQueryPool(commands, timestampPool, query, 2);
+            vk.vkCmdResetQueryPool(commands, timestampPool, query, queriesPerFrame);
             vk.vkCmdWriteTimestamp2(commands, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, timestampPool, query);
         }
-        context.beginLabel(commands, "Vertex color forward pass");
+        recordShadow(frame, shadows);
+        if (timestampPool) {
+            vk.vkCmdWriteTimestamp2(commands, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampPool, query + 1);
+        }
+        context.beginLabel(commands, "Opaque forward pass");
 
         auto barrier = info<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
         // The acquire wait covers this transition. The clear discards previous contents.
@@ -750,6 +884,13 @@ struct Renderer::Impl {
         color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         color.clearValue.color = {{atmosphere.color[0], atmosphere.color[1],
                                    atmosphere.color[2], 1.0f}};
+        if (encodeSrgb) {
+            for (std::size_t channel = 0; channel < 3; ++channel) {
+                auto& value = color.clearValue.color.float32[channel];
+                value = value <= 0.0031308f ? 12.92f * value
+                    : 1.055f * std::pow(value, 1.0f / 2.4f) - 0.055f;
+            }
+        }
 
         auto depth = info<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
         depth.imageView = depthTarget.view;
@@ -782,15 +923,7 @@ struct Renderer::Impl {
                                             1, 1, &set, 0, nullptr);
                 boundMaterial = set;
             }
-            const auto& mesh = meshes[batch.mesh];
-            constexpr VkDeviceSize offset = 0;
-            vk.vkCmdBindVertexBuffers(commands, 0, 1, &mesh.geometry.handle, &offset);
-            if (mesh.indexCount > 0) {
-                vk.vkCmdBindIndexBuffer(commands, mesh.geometry.handle, mesh.indexOffset, VK_INDEX_TYPE_UINT32);
-                vk.vkCmdDrawIndexed(commands, mesh.indexCount, batch.instances, 0, 0, batch.firstInstance);
-            } else {
-                vk.vkCmdDraw(commands, mesh.vertexCount, batch.instances, 0, batch.firstInstance);
-            }
+            drawBatch(commands, batch);
         }
         if (overlay) {
             ImGui::SetCurrentContext(overlayContext);
@@ -808,7 +941,7 @@ struct Renderer::Impl {
         vk.vkCmdPipelineBarrier2(commands, &dependency);
         context.endLabel(commands);
         if (timestampPool) {
-            vk.vkCmdWriteTimestamp2(commands, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampPool, query + 1);
+            vk.vkCmdWriteTimestamp2(commands, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampPool, query + 2);
         }
         check(vk.vkEndCommandBuffer(commands), "End frame command buffer");
     }
@@ -827,17 +960,24 @@ struct Renderer::Impl {
 
         const auto prepStart = Clock::now();
         if (frame.hasTimestamps) {
-            uint64_t ticks[2]{};
-            check(vk.vkGetQueryPoolResults(context.device, timestampPool, static_cast<uint32_t>(2 * frameIndex),
-                2, sizeof(ticks), ticks, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT), "Read frame timestamps");
-            stats.gpuMs = double((ticks[1] - ticks[0]) & timestampMask) * timestampPeriod / 1'000'000;
+            uint64_t ticks[queriesPerFrame]{};
+            check(vk.vkGetQueryPoolResults(context.device, timestampPool,
+                static_cast<uint32_t>(queriesPerFrame * frameIndex), queriesPerFrame,
+                sizeof(ticks), ticks, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT), "Read frame timestamps");
+            const auto timeMs = [&](uint64_t end) {
+                return double((end - ticks[0]) & timestampMask) * timestampPeriod / 1'000'000;
+            };
+            stats.gpuMs = timeMs(ticks[2]);
+            if (frame.hadShadowPass) stats.shadowGpuMs = timeMs(ticks[1]);
         }
         const auto extent = swapchain->extent;
         const float aspect = static_cast<float>(extent.width) / static_cast<float>(extent.height);
-        const auto uniforms = makeSceneUniforms(camera, aspect, light, localLights, atmosphere);
+        const bool encodeSrgb = swapchain->format == VK_FORMAT_B8G8R8A8_UNORM ||
+                                swapchain->format == VK_FORMAT_R8G8B8A8_UNORM;
+        const auto uniforms = makeSceneUniforms(camera, aspect, light, localLights, atmosphere, encodeSrgb);
         check(vmaCopyMemoryToAllocation(context.allocator, &uniforms, frame.sceneUniforms->allocation,
                                         0, sizeof(uniforms)), "Update frame scene uniforms");
-        prepareObjects(frame, draws, uniforms.viewProjection, stats);
+        prepareObjects(frame, draws, uniforms, stats);
         stats.textureBytes = textureBytes;
         stats.cpuMs += elapsedMs(prepStart);
 
@@ -857,7 +997,8 @@ struct Renderer::Impl {
 
         const auto submitStart = Clock::now();
         const auto& image = swapchain->images.at(imageIndex);
-        record(frame, image, *depthTargets[frameIndex], atmosphere, overlay);
+        const bool shadows = uniforms.renderOptions[0] >= 0;
+        record(frame, image, *depthTargets[frameIndex], atmosphere, shadows, encodeSrgb, overlay);
         auto wait = info<VkSemaphoreSubmitInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO);
         wait.semaphore = frame.imageAvailable;
         wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -877,6 +1018,8 @@ struct Renderer::Impl {
         check(vk.vkResetFences(context.device, 1, &frame.complete), "Reset frame fence");
         check(vk.vkQueueSubmit2(context.graphicsQueue, 1, &submission, frame.complete), "Submit frame");
         frame.hasTimestamps = timestampPool != VK_NULL_HANDLE;
+        frame.hadShadowPass = shadows;
+        frame.shadowInitialized = true;
         stats.cpuMs += elapsedMs(submitStart);
 
         auto present = info<VkPresentInfoKHR>(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
@@ -901,7 +1044,9 @@ struct Renderer::Impl {
     ImGuiContext* overlayContext{};
     std::unique_ptr<Swapchain> swapchain;
     std::array<std::unique_ptr<DepthTarget>, framesInFlight> depthTargets;
-    std::unique_ptr<ColorPipeline> pipeline;
+    std::array<std::unique_ptr<DepthTarget>, framesInFlight> shadowTargets;
+    std::unique_ptr<ScenePipeline> pipeline, shadowPipeline;
+    VkSampler shadowSampler{};
     std::vector<Mesh> meshes;
     std::vector<std::unique_ptr<GpuTexture>> textures;
     std::vector<GpuMaterial> materials;
@@ -917,6 +1062,7 @@ struct Renderer::Impl {
     std::vector<std::size_t> visibleIds;
     std::vector<DrawConstants> objects;
     std::vector<Batch> batches;
+    std::vector<Batch> shadowBatches;
     VkCommandPool commandPool{};
     VkCommandBuffer uploadCommands{};
     VkFence uploadComplete{};

@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 
 #include "scene_uniforms.glsl"
+#include "draw_transforms.glsl"
 
 layout(location = 0) in vec3 position;
 layout(location = 1) in vec3 color;
@@ -13,15 +14,6 @@ layout(location = 1) out vec3 worldNormal;
 layout(location = 2) out vec3 worldPosition;
 layout(location = 3) out vec2 fragUV;
 layout(location = 4) out vec4 worldTangent;
-
-struct DrawTransform {
-    mat4 model;
-    vec4 normalAndColor[3];
-};
-
-layout(std430, set = 0, binding = 1) readonly buffer DrawTransforms {
-    DrawTransform objects[];
-};
 
 void main() {
     DrawTransform transform = objects[gl_InstanceIndex];

@@ -33,6 +33,7 @@ private:
 
     std::array<Settings, localLightCount + 1> settings_{};
     int selected_{};
+    int renderView_{};
     bool styleReady_{};
 };
 

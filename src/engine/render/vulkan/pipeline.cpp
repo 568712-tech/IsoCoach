@@ -3,6 +3,7 @@
 #include "engine/render/renderer.hpp"
 
 #include <iterator>
+#include <optional>
 #include <span>
 
 namespace diver::vulkan {
@@ -13,6 +14,9 @@ constexpr uint32_t vertexCode[] = {
 };
 constexpr uint32_t fragmentCode[] = {
 #include "vertex_color.frag.spv.inc"
+};
+constexpr uint32_t shadowCode[] = {
+#include "shadow.vert.spv.inc"
 };
 
 class ShaderModule {
@@ -51,15 +55,19 @@ private:
 
 }
 
-ColorPipeline::ColorPipeline(const Context& context, VkFormat colorFormat, VkFormat depthFormat,
+ScenePipeline::ScenePipeline(const Context& context, VkFormat colorFormat, VkFormat depthFormat,
                              VkDescriptorSetLayout sceneLayout, VkDescriptorSetLayout materialLayout)
-    : ColorPipeline(context) {
-    const ShaderModule vertex(context, vertexCode, "src/shaders/vertex_color.vert");
-    const ShaderModule fragment(context, fragmentCode, "src/shaders/vertex_color.frag");
-    const VkPipelineShaderStageCreateInfo stages[] = {
-        vertex.stage(VK_SHADER_STAGE_VERTEX_BIT),
-        fragment.stage(VK_SHADER_STAGE_FRAGMENT_BIT),
-    };
+    : ScenePipeline(context) {
+    const bool shadow = colorFormat == VK_FORMAT_UNDEFINED;
+    const char* label = shadow ? "Spotlight shadow pipeline" : "Opaque forward pipeline";
+    const ShaderModule vertex(context, shadow ? std::span<const uint32_t>(shadowCode) : vertexCode,
+        shadow ? "src/shaders/shadow.vert" : "src/shaders/vertex_color.vert");
+    VkPipelineShaderStageCreateInfo stages[2]{vertex.stage(VK_SHADER_STAGE_VERTEX_BIT)};
+    std::optional<ShaderModule> fragment;
+    if (!shadow) {
+        fragment.emplace(context, fragmentCode, "src/shaders/vertex_color.frag");
+        stages[1] = fragment->stage(VK_SHADER_STAGE_FRAGMENT_BIT);
+    }
 
     const VkVertexInputBindingDescription binding{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
     const VkVertexInputAttributeDescription attributes[] = {
@@ -73,7 +81,7 @@ ColorPipeline::ColorPipeline(const Context& context, VkFormat colorFormat, VkFor
         VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
     vertexInput.vertexBindingDescriptionCount = 1;
     vertexInput.pVertexBindingDescriptions = &binding;
-    vertexInput.vertexAttributeDescriptionCount = static_cast<uint32_t>(std::size(attributes));
+    vertexInput.vertexAttributeDescriptionCount = shadow ? 1 : static_cast<uint32_t>(std::size(attributes));
     vertexInput.pVertexAttributeDescriptions = attributes;
 
     auto assembly = info<VkPipelineInputAssemblyStateCreateInfo>(
@@ -91,6 +99,9 @@ ColorPipeline::ColorPipeline(const Context& context, VkFormat colorFormat, VkFor
     raster.cullMode = VK_CULL_MODE_BACK_BIT;
     raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     raster.lineWidth = 1.0f;
+    raster.depthBiasEnable = shadow;
+    raster.depthBiasConstantFactor = 1.25f;
+    raster.depthBiasSlopeFactor = 1.5f;
 
     auto samples = info<VkPipelineMultisampleStateCreateInfo>(
         VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
@@ -118,20 +129,20 @@ ColorPipeline::ColorPipeline(const Context& context, VkFormat colorFormat, VkFor
 
     auto layoutInfo = info<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
     const VkDescriptorSetLayout layouts[]{sceneLayout, materialLayout};
-    layoutInfo.setLayoutCount = 2;
+    layoutInfo.setLayoutCount = shadow ? 1 : 2;
     layoutInfo.pSetLayouts = layouts;
     check(context.vk.vkCreatePipelineLayout(context.device, &layoutInfo, nullptr, &layout_),
           "Create graphics pipeline layout");
-    context.name(VK_OBJECT_TYPE_PIPELINE_LAYOUT, layout_, "Forward scene and material layout");
+    context.name(VK_OBJECT_TYPE_PIPELINE_LAYOUT, layout_, label);
 
     auto rendering = info<VkPipelineRenderingCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO);
-    rendering.colorAttachmentCount = 1;
-    rendering.pColorAttachmentFormats = &colorFormat;
+    rendering.colorAttachmentCount = shadow ? 0 : 1;
+    rendering.pColorAttachmentFormats = shadow ? nullptr : &colorFormat;
     rendering.depthAttachmentFormat = depthFormat;
 
     auto createInfo = info<VkGraphicsPipelineCreateInfo>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
     createInfo.pNext = &rendering;
-    createInfo.stageCount = 2;
+    createInfo.stageCount = shadow ? 1 : 2;
     createInfo.pStages = stages;
     createInfo.pVertexInputState = &vertexInput;
     createInfo.pInputAssemblyState = &assembly;
@@ -139,15 +150,15 @@ ColorPipeline::ColorPipeline(const Context& context, VkFormat colorFormat, VkFor
     createInfo.pRasterizationState = &raster;
     createInfo.pMultisampleState = &samples;
     createInfo.pDepthStencilState = &depth;
-    createInfo.pColorBlendState = &blend;
+    createInfo.pColorBlendState = shadow ? nullptr : &blend;
     createInfo.pDynamicState = &dynamic;
     createInfo.layout = layout_;
     check(context.vk.vkCreateGraphicsPipelines(context.device, VK_NULL_HANDLE, 1, &createInfo,
-                                               nullptr, &handle), "Create opaque forward pipeline");
-    context.name(VK_OBJECT_TYPE_PIPELINE, handle, "Opaque forward pipeline");
+                                               nullptr, &handle), label);
+    context.name(VK_OBJECT_TYPE_PIPELINE, handle, label);
 }
 
-ColorPipeline::~ColorPipeline() {
+ScenePipeline::~ScenePipeline() {
     context_.vk.vkDestroyPipeline(context_.device, handle, nullptr);
     context_.vk.vkDestroyPipelineLayout(context_.device, layout_, nullptr);
 }

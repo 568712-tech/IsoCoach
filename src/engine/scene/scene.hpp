@@ -38,7 +38,7 @@ struct DirectionalLight {
     std::array<float, 3> color{1, 1, 1};
 };
 
-inline constexpr std::size_t maxLocalLights = 5;
+inline constexpr std::size_t maxLocalLights = 6;
 
 struct LocalLight {
     std::array<float, 3> position{};
@@ -48,11 +48,15 @@ struct LocalLight {
     std::array<float, 3> direction{}; // World-space direction of a spotlight's beam.
     float innerConeCos = 1.0f;
     float outerConeCos = -1.0f; // -1 selects an omnidirectional point light.
+    bool castsShadow = false; // The renderer uses the first active, eligible spotlight.
 };
+
+enum class RenderView { Shaded, Normals, Roughness, Depth, Shadows };
 
 struct Atmosphere {
     std::array<float, 3> color{0.012f, 0.018f, 0.032f};
     float density = 0.0f;
+    RenderView view = RenderView::Shaded;
 };
 
 struct Scene {
