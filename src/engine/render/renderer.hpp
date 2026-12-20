@@ -33,6 +33,7 @@ struct MeshDraw {
     Shading shading = Shading::Directional;
     std::optional<std::size_t> material{};
     std::size_t objectIndex{};
+    bool castsDirectionalShadow = true;
 };
 
 struct RenderStats {
@@ -47,6 +48,7 @@ struct RenderStats {
     std::size_t shadowDraws{};
     std::optional<double> shadowGpuMs;
     Resolution drawable;
+    std::size_t renderTargetBytes{};
 };
 
 struct UploadStats {

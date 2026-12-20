@@ -54,6 +54,20 @@ void drawMeter(float fraction, ImVec4 color, float height, int segments = 1) {
 
 }
 
+void StationChallenge::cue(float frequency, float seconds, float delay) {
+    if (!audio_) return;
+    constexpr auto rate = AudioMixer::sampleRate;
+    std::vector<float> samples(static_cast<std::size_t>(seconds * rate));
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        const float t = static_cast<float>(i) / rate;
+        const float envelope = std::clamp(std::min(t, seconds - t) * 90.0f, 0.0f, 1.0f);
+        const float phase = 2.0f * std::numbers::pi_v<float> * frequency * t;
+        samples[i] = 0.15f * envelope * (std::sin(phase) + 0.18f * std::sin(2.0f * phase));
+    }
+    audio_->play(std::make_shared<const std::vector<float>>(std::move(samples)),
+                 1.0f, false, {}, 1.0f, delay);
+}
+
 void StationChallenge::start(Retry reason) {
     phase_ = Phase::Rest;
     retry_ = reason;
@@ -63,7 +77,7 @@ void StationChallenge::start(Retry reason) {
     for (auto& button : roundButtons_) {
         button = SDL_rand(2) == 0 ? MouseAction::Primary : MouseAction::Secondary;
     }
-    audio_.play(reason == Retry::None ? 294.0f : 160.0f, 0.12f);
+    cue(reason == Retry::None ? 294.0f : 160.0f, 0.12f);
 }
 
 PulseZone StationChallenge::pulseZone() const {
@@ -83,7 +97,7 @@ void StationChallenge::startBurst() {
     retry_ = Retry::None;
     clicks_ = 0;
     timeLeft_ = difficulties[difficulty_].pulseSeconds;
-    audio_.play(pulseButton() == MouseAction::Primary ? 523.25f : 659.25f, 0.065f);
+    cue(pulseButton() == MouseAction::Primary ? 523.25f : 659.25f, 0.065f);
 }
 
 void StationChallenge::advance(double seconds) {
@@ -120,8 +134,8 @@ void StationChallenge::press(MouseAction button) {
     best = std::max(best, round_);
     if (round_ == roundCount) {
         phase_ = Phase::Complete;
-        audio_.play(659.25f, 0.09f);
-        audio_.play(880.0f, 0.22f);
+        cue(659.25f, 0.09f);
+        cue(880.0f, 0.22f, 0.09f);
         return;
     }
     if (round_ == roundsPerPedestal) {
@@ -130,13 +144,13 @@ void StationChallenge::press(MouseAction button) {
         phase_ = Phase::Countdown;
         timeLeft_ = difficulties[difficulty_].countdownSeconds;
     }
-    audio_.play(349.23f, 0.06f);
+    cue(349.23f, 0.06f);
 }
 
 void StationChallenge::retryPulse(Retry reason) {
     phase_ = Phase::Rest;
     retry_ = reason;
-    audio_.play(160.0f, 0.16f);
+    cue(160.0f, 0.16f);
 }
 
 void StationChallenge::update(const FrameInput& input, const WalkCamera& camera) {
@@ -298,19 +312,18 @@ void StationChallenge::drawPanel(const WalkCamera& camera, bool menuOpen, bool m
 }
 
 void StationChallenge::drawHud(const WalkCamera& camera, bool menuOpen, bool mouseCaptured, const Engine& engine) {
+    if (!active_) return;
     const auto& viewport = *ImGui::GetMainViewport();
+    const bool selection = selectionMenuOpen();
     const float width = std::min(475.0f, viewport.WorkSize.x - 28.0f);
     if (width < 100.0f) return;
-    if (active_) {
-        const bool selection = selectionMenuOpen();
-        const float y = selection ? viewport.WorkSize.y / 2.0f : viewport.WorkSize.y - 18.0f;
-        ImGui::SetNextWindowPos({viewport.WorkPos.x + viewport.WorkSize.x / 2.0f, viewport.WorkPos.y + y},
-                                ImGuiCond_Always, {0.5f, selection ? 0.5f : 1.0f});
-        ImGui::SetNextWindowSize({width, 0});
-    } else return;
+    const float y = selection ? viewport.WorkSize.y * 0.5f : viewport.WorkSize.y - 18.0f;
+    ImGui::SetNextWindowPos({viewport.WorkPos.x + viewport.WorkSize.x * 0.5f, viewport.WorkPos.y + y},
+                            ImGuiCond_Always, {0.5f, selection ? 0.5f : 1.0f});
+    ImGui::SetNextWindowSize({width, 0});
     ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize;
-    if (!selectionMenuOpen() || menuOpen) flags |= ImGuiWindowFlags_NoInputs;
+    if (!selection || menuOpen) flags |= ImGuiWindowFlags_NoInputs;
     if (ImGui::Begin("Pump Pulse HUD", nullptr, flags)) {
         ImGui::PushTextWrapPos(0);
         drawPanel(camera, menuOpen, mouseCaptured, engine);

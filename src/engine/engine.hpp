@@ -1,5 +1,6 @@
 #pragma once
 
+#include "engine/audio/audio_mixer.hpp"
 #include "engine/platform/window.hpp"
 #include "engine/render/renderer.hpp"
 #include "engine/scene/scene.hpp"
@@ -18,13 +19,13 @@ namespace diver {
 
 enum class MouseAction { Primary, Secondary };
 enum class InputAction {
-    Forward, Back, Left, Right, Rise, Descend, Interact, Flashlight, ChangeView, Minigame, Restart, Start, Jump,
+    Forward, Back, Left, Right, Rise, Descend, Interact, ChangeView, Minigame, Restart, Start, Jump,
     Cinematic, Count
 };
 
 inline constexpr std::array<std::string_view, static_cast<std::size_t>(InputAction::Count)> inputActionNames{
     "forward", "back", "left", "right", "rise", "descend",
-    "interact", "flashlight", "view", "minigame", "restart", "start", "jump", "cinematic",
+    "interact", "view", "minigame", "restart", "start", "jump", "cinematic",
 };
 
 struct MouseActionPress {
@@ -40,7 +41,6 @@ struct FrameInput {
     float moveUp{};
     float deltaSeconds{};
     bool interactPressed{};
-    bool flashlightPressed{};
     bool changeViewPressed{};
     bool minigamePressed{};
     bool restartPressed{};
@@ -70,6 +70,7 @@ struct FrameStats {
     std::size_t shadowDraws{};
     std::optional<double> shadowGpuMs;
     Resolution drawable;
+    std::size_t renderTargetBytes{};
 };
 
 struct FrameControls {
@@ -89,6 +90,7 @@ public:
     ~Engine();
 
     Resources& resources() { return resources_; }
+    AudioMixer& audio() { return audio_; }
     bool bind(InputAction action, std::string_view key);
     std::string bindingName(InputAction action) const;
     UploadStats uploadStats() const;
@@ -111,6 +113,7 @@ private:
 
     struct RenderState;
     Window window_;
+    AudioMixer audio_;
     Resources resources_;
     std::unique_ptr<RenderState> render_;
     std::array<std::array<int, 2>, inputActionNames.size()> bindings_;

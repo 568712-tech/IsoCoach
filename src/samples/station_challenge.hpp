@@ -1,7 +1,6 @@
 #pragma once
 
 #include "engine/engine.hpp"
-#include "engine/platform/tone_player.hpp"
 
 #include <array>
 #include <cstddef>
@@ -14,7 +13,7 @@ enum class PulseZone { Left, Right };
 
 class StationChallenge {
 public:
-    StationChallenge() = default;
+    explicit StationChallenge(AudioMixer* audio = nullptr) : audio_(audio) {}
     StationChallenge(const StationChallenge&) = delete;
     StationChallenge& operator=(const StationChallenge&) = delete;
 
@@ -57,10 +56,11 @@ private:
     void advance(double seconds);
     void press(MouseAction button);
     void retryPulse(Retry reason);
+    void cue(float frequency, float seconds, float delay = 0.0f);
     void drawDifficulty(const Engine& engine);
     void drawPanel(const WalkCamera& camera, bool menuOpen, bool mouseCaptured, const Engine& engine);
 
-    TonePlayer audio_;
+    AudioMixer* audio_;
     bool active_{};
     bool playRequested_{};
     Phase phase_{Phase::Ready};

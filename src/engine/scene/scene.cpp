@@ -12,9 +12,14 @@ Mat4 Transform::matrix() const {
         !std::ranges::all_of(scale, [finite](float value) { return finite(value) && value > 0.0f; })) {
         throw std::invalid_argument("A transform requires finite values and positive scale");
     }
-    return Mat4::translation(position[0], position[1], position[2]) *
-           Mat4::rotationY(rotation[1]) * Mat4::rotationX(rotation[0]) *
-           Mat4::rotationZ(rotation[2]) * Mat4::scaling(scale[0], scale[1], scale[2]);
+    auto result = rotation[1] == 0.0f ? Mat4::identity() : Mat4::rotationY(rotation[1]);
+    if (rotation[0] != 0.0f) result = result * Mat4::rotationX(rotation[0]);
+    if (rotation[2] != 0.0f) result = result * Mat4::rotationZ(rotation[2]);
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        for (std::size_t row = 0; row < 3; ++row) result.columns[axis][row] *= scale[axis];
+        result.columns[3][axis] = position[axis];
+    }
+    return result;
 }
 
 }

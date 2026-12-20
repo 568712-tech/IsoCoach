@@ -28,6 +28,13 @@ constexpr uint32_t compositeCode[] = {
 #include "composite.frag.spv.inc"
 };
 
+constexpr uint32_t volumeCode[] = {
+#include "volume.frag.spv.inc"
+};
+constexpr uint32_t exposureCode[] = {
+#include "exposure.frag.spv.inc"
+};
+
 class ShaderModule {
 public:
     ShaderModule(const Context& context, std::span<const uint32_t> code, const char* source)
@@ -66,15 +73,17 @@ private:
 
 ScenePipeline::ScenePipeline(const Context& context, VkFormat colorFormat, VkFormat depthFormat,
                              VkDescriptorSetLayout sceneLayout, VkDescriptorSetLayout materialLayout,
-                             VkSampleCountFlagBits sampleCount)
+                             VkSampleCountFlagBits sampleCount, bool cameraDepth, bool shadePerSample)
     : ScenePipeline(context) {
-    const bool shadow = colorFormat == VK_FORMAT_UNDEFINED;
-    const char* label = shadow ? "Spotlight shadow pipeline" : "Opaque forward pipeline";
-    const ShaderModule vertex(context, shadow ? std::span<const uint32_t>(shadowCode) : vertexCode,
-        shadow ? "src/shaders/shadow.vert" : "src/shaders/vertex_color.vert");
+    const bool depthOnly = colorFormat == VK_FORMAT_UNDEFINED;
+    const bool shadow = depthOnly && !cameraDepth;
+    const char* label = cameraDepth ? "Contact shadow depth pipeline" :
+        shadow ? "Shadow depth pipeline" : "Opaque forward pipeline";
+    const ShaderModule vertex(context, depthOnly ? std::span<const uint32_t>(shadowCode) : vertexCode,
+        depthOnly ? "src/shaders/shadow.vert" : "src/shaders/vertex_color.vert");
     VkPipelineShaderStageCreateInfo stages[2]{vertex.stage(VK_SHADER_STAGE_VERTEX_BIT)};
     std::optional<ShaderModule> fragment;
-    if (!shadow) {
+    if (!depthOnly) {
         fragment.emplace(context, fragmentCode, "src/shaders/vertex_color.frag");
         stages[1] = fragment->stage(VK_SHADER_STAGE_FRAGMENT_BIT);
     }
@@ -91,7 +100,7 @@ ScenePipeline::ScenePipeline(const Context& context, VkFormat colorFormat, VkFor
         VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
     vertexInput.vertexBindingDescriptionCount = 1;
     vertexInput.pVertexBindingDescriptions = &binding;
-    vertexInput.vertexAttributeDescriptionCount = shadow ? 1 : static_cast<uint32_t>(std::size(attributes));
+    vertexInput.vertexAttributeDescriptionCount = depthOnly ? 1 : static_cast<uint32_t>(std::size(attributes));
     vertexInput.pVertexAttributeDescriptions = attributes;
 
     auto assembly = info<VkPipelineInputAssemblyStateCreateInfo>(
@@ -106,17 +115,17 @@ ScenePipeline::ScenePipeline(const Context& context, VkFormat colorFormat, VkFor
     auto raster = info<VkPipelineRasterizationStateCreateInfo>(
         VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO);
     raster.polygonMode = VK_POLYGON_MODE_FILL;
-    raster.cullMode = VK_CULL_MODE_BACK_BIT;
+    raster.cullMode = shadow ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
     raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     raster.lineWidth = 1.0f;
     raster.depthBiasEnable = shadow;
     raster.depthBiasConstantFactor = 1.0f;
-    raster.depthBiasSlopeFactor = 1.25f;
+    raster.depthBiasSlopeFactor = 0.20f;
 
     auto samples = info<VkPipelineMultisampleStateCreateInfo>(
         VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
     samples.rasterizationSamples = sampleCount;
-    samples.sampleShadingEnable = !shadow && sampleCount != VK_SAMPLE_COUNT_1_BIT && context.sampleRateShading;
+    samples.sampleShadingEnable = shadePerSample;
     samples.minSampleShading = 0.5f;
 
     auto depth = info<VkPipelineDepthStencilStateCreateInfo>(
@@ -141,20 +150,25 @@ ScenePipeline::ScenePipeline(const Context& context, VkFormat colorFormat, VkFor
 
     auto layoutInfo = info<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
     const VkDescriptorSetLayout layouts[]{sceneLayout, materialLayout};
-    layoutInfo.setLayoutCount = shadow ? 1 : 2;
+    layoutInfo.setLayoutCount = depthOnly ? 1 : 2;
     layoutInfo.pSetLayouts = layouts;
+    const VkPushConstantRange shadowLayer{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(int32_t)};
+    if (depthOnly) {
+        layoutInfo.pushConstantRangeCount = 1;
+        layoutInfo.pPushConstantRanges = &shadowLayer;
+    }
     check(context.vk.vkCreatePipelineLayout(context.device, &layoutInfo, nullptr, &layout_),
           "Create graphics pipeline layout");
     context.name(VK_OBJECT_TYPE_PIPELINE_LAYOUT, layout_, label);
 
     auto rendering = info<VkPipelineRenderingCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO);
-    rendering.colorAttachmentCount = shadow ? 0 : 1;
-    rendering.pColorAttachmentFormats = shadow ? nullptr : &colorFormat;
+    rendering.colorAttachmentCount = depthOnly ? 0 : 1;
+    rendering.pColorAttachmentFormats = depthOnly ? nullptr : &colorFormat;
     rendering.depthAttachmentFormat = depthFormat;
 
     auto createInfo = info<VkGraphicsPipelineCreateInfo>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
     createInfo.pNext = &rendering;
-    createInfo.stageCount = shadow ? 1 : 2;
+    createInfo.stageCount = depthOnly ? 1 : 2;
     createInfo.pStages = stages;
     createInfo.pVertexInputState = &vertexInput;
     createInfo.pInputAssemblyState = &assembly;
@@ -162,7 +176,7 @@ ScenePipeline::ScenePipeline(const Context& context, VkFormat colorFormat, VkFor
     createInfo.pRasterizationState = &raster;
     createInfo.pMultisampleState = &samples;
     createInfo.pDepthStencilState = &depth;
-    createInfo.pColorBlendState = shadow ? nullptr : &blend;
+    createInfo.pColorBlendState = depthOnly ? nullptr : &blend;
     createInfo.pDynamicState = &dynamic;
     createInfo.layout = layout_;
     check(context.vk.vkCreateGraphicsPipelines(context.device, VK_NULL_HANDLE, 1, &createInfo,
@@ -176,13 +190,23 @@ ScenePipeline::~ScenePipeline() {
 }
 
 ScreenPipeline::ScreenPipeline(const Context& context, ScreenPass pass, VkFormat format,
-                               VkDescriptorSetLayout descriptors, uint32_t constantBytes)
+                               VkDescriptorSetLayout descriptors, uint32_t constantBytes,
+                               VkDescriptorSetLayout sceneLayout)
     : ScreenPipeline(context) {
-    const bool bloom = pass == ScreenPass::Bloom;
-    const char* label = bloom ? "HDR bloom pipeline" : "Scene composite pipeline";
+    const struct {
+        std::span<const uint32_t> code;
+        const char* file;
+        const char* label;
+    } shaders[]{
+        {bloomCode, "src/shaders/bloom.frag", "HDR bloom pipeline"},
+        {compositeCode, "src/shaders/composite.frag", "Scene composite pipeline"},
+        {volumeCode, "src/shaders/volume.frag", "Volumetric fog pipeline"},
+        {exposureCode, "src/shaders/exposure.frag", "Exposure metering pipeline"},
+    };
+    const auto& shader = shaders[static_cast<int>(pass)];
+    const auto* label = shader.label;
     const ShaderModule vertex(context, fullscreenCode, "src/shaders/fullscreen.vert");
-    const ShaderModule fragment(context, bloom ? std::span<const uint32_t>(bloomCode) : compositeCode,
-                                bloom ? "src/shaders/bloom.frag" : "src/shaders/composite.frag");
+    const ShaderModule fragment(context, shader.code, shader.file);
     const VkPipelineShaderStageCreateInfo stages[]{vertex.stage(VK_SHADER_STAGE_VERTEX_BIT),
                                                    fragment.stage(VK_SHADER_STAGE_FRAGMENT_BIT)};
     const auto vertexInput = info<VkPipelineVertexInputStateCreateInfo>(
@@ -212,8 +236,9 @@ ScreenPipeline::ScreenPipeline(const Context& context, ScreenPass pass, VkFormat
 
     const VkPushConstantRange constants{VK_SHADER_STAGE_FRAGMENT_BIT, 0, constantBytes};
     auto layoutInfo = info<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
-    layoutInfo.setLayoutCount = 1;
-    layoutInfo.pSetLayouts = &descriptors;
+    const VkDescriptorSetLayout layouts[]{descriptors, sceneLayout};
+    layoutInfo.setLayoutCount = sceneLayout ? 2 : 1;
+    layoutInfo.pSetLayouts = layouts;
     layoutInfo.pushConstantRangeCount = 1;
     layoutInfo.pPushConstantRanges = &constants;
     check(context.vk.vkCreatePipelineLayout(context.device, &layoutInfo, nullptr, &layout_),

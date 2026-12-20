@@ -2,7 +2,9 @@
 
 #include "engine/assets/cooked_model.hpp"
 #include "samples/light_controls.hpp"
+#include "samples/station_audio.hpp"
 #include "samples/station_challenge.hpp"
+#include "samples/tunnel_rush.hpp"
 #include "samples/walk_camera.hpp"
 
 #include <SDL3/SDL.h>
@@ -45,8 +47,9 @@ constexpr float roomEntry = 8.48f;
 constexpr float ceilingLightY = 4.12f;
 constexpr std::array ceilingTubeOffsets{-0.091f, 0.091f};
 constexpr std::array ceilingFixtureDepths{-2.08f, 2.08f};
-constexpr std::size_t ceilingLight = localLightCount;
-constexpr std::size_t pedestalLight = ceilingLight + ceilingFixtureDepths.size();
+constexpr std::size_t ceilingLight = rearCeilingLight;
+constexpr std::size_t pedestalLight = localLightCount;
+static_assert(ceilingLight + ceilingFixtureDepths.size() == pedestalLight);
 static_assert(pedestalLight < maxLocalLights);
 constexpr std::array pulseZones{PulseZone::Left, PulseZone::Right};
 constexpr float pedestalLensHeight = 0.96f;
@@ -447,6 +450,7 @@ void loadStationBindings(Engine& engine) {
         std::istringstream entry(line);
         std::string action, key;
         if (!(entry >> action) || action.front() == '#') continue;
+        if (action == "flashlight") continue; // Ignore retired bindings in existing configs.
         std::getline(entry >> std::ws, key);
         if (const auto end = key.find_last_not_of(" \t\r"); end != std::string::npos) key.resize(end + 1);
         const auto found = std::ranges::find(inputActionNames, action);
@@ -457,14 +461,16 @@ void loadStationBindings(Engine& engine) {
     }
 }
 
-StationAssets loadStationAssets(Engine& engine) {
+std::filesystem::path assetDirectory() {
     const char* base = SDL_GetBasePath();
     if (!base) throw std::runtime_error("Cannot locate the executable's asset directory");
-    const auto directory = std::filesystem::path(std::u8string(
-        reinterpret_cast<const char8_t*>(base)));
+    return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(base))) / "assets";
+}
+
+StationAssets loadStationAssets(Engine& engine) {
     auto& r = engine.resources();
     std::vector<std::string> paths;
-    const auto asset = loadCookedModel(r, directory / "assets/pump_station.diver", &paths);
+    const auto asset = loadCookedModel(r, assetDirectory() / "pump_station.diver", &paths);
     const auto& parts = r.get(asset).parts;
 
     const auto material = [&](std::string_view path) {
@@ -501,13 +507,13 @@ StationAssets loadStationAssets(Engine& engine) {
 
 constexpr uint32_t deckRows = 48;
 
-// Bake contact darkening into the deck so the floor reads under moving light.
+// Retain broad grounding under the machinery without baking black contact lines into the tread.
 MeshData deckSurface(float x, float tone, uint32_t firstRow, uint32_t rowCount) {
     const auto contact = [](Vec3 p, Vec3 object, float halfX, float halfZ) {
         const float dx = std::max(0.0f, std::abs(p[0] - object[0]) - halfX);
         const float dz = std::max(0.0f, std::abs(p[2] - object[2]) - halfZ);
         const float distance = std::hypot(dx, dz);
-        return 1.0f - 0.57f * std::exp(-3.8f * distance) - 0.27f * std::exp(-15.0f * distance);
+        return 1.0f - 0.32f * std::exp(-3.8f * distance) - 0.07f * std::exp(-13.0f * distance);
     };
     constexpr uint32_t columns = 12;
     constexpr uint32_t stride = columns + 1;
@@ -539,7 +545,7 @@ MeshData deckSurface(float x, float tone, uint32_t firstRow, uint32_t rowCount) 
     return mesh;
 }
 
-ModelResource buildStation(Engine& engine, const Materials& m) {
+ModelResource buildStation(Engine& engine, const Materials& m, bool tunnelEntrance) {
     auto& r = engine.resources();
     ModelData station;
     MeshData deck, concrete, panels, metal, safety, ink;
@@ -556,6 +562,10 @@ ModelResource buildStation(Engine& engine, const Materials& m) {
             station.parts.push_back({r.add(deckSurface(x, tone, row, sectionRows)), m.deck});
         }
         box(deck, {x,-0.0015f,0.03f}, {0.985f,0.0285f,4.29f}, {tone,tone,tone});
+        if (tile < 3) {
+            // The plate joint has a shallow backing below the tread.
+            box(deck, {x + 1.0f,0.011f,0.03f}, {0.020f,0.013f,4.29f}, {0.66f,0.66f,0.66f});
+        }
         for (float offset : {-0.91f, 0.91f}) {
             for (float z : {-4.15f, -2.15f, -0.15f, 1.85f, 4.21f}) {
                 bolt(metal, panels, {x + offset,0.029f,z}, Axis::Up, 0.019f);
@@ -604,10 +614,16 @@ ModelResource buildStation(Engine& engine, const Materials& m) {
         }
         box(safety, {x,3.00f,-3.86f}, {0.68f,0.025f,0.025f});
     }
-    box(panels, {0,2.75f,-3.88f}, {2.29f,0.76f,0.13f}, {0.18f,0.28f,0.36f});
-    box(metal, {0,3.48f,-3.73f}, {2.29f,0.025f,0.035f});
-    placard(ink, {{{-2.23f,2.03f,-3.747f}, {2.23f,2.03f,-3.747f},
-                   {2.23f,3.47f,-3.747f}, {-2.23f,3.47f,-3.747f}}}, {0,0,1}, stationSign);
+    const float signCenter = tunnelEntrance ? 3.48f : 2.75f;
+    const float signHalfHeight = tunnelEntrance ? 0.55f : 0.76f;
+    const float signHalfWidth = tunnelEntrance ? 1.64f : 2.29f;
+    const float signTop = signCenter + signHalfHeight;
+    const float signBottom = signCenter - signHalfHeight;
+    box(panels, {0,signCenter,-3.88f}, {signHalfWidth,signHalfHeight,0.13f}, {0.18f,0.28f,0.36f});
+    box(metal, {0,signTop - 0.03f,-3.73f}, {signHalfWidth,0.025f,0.035f});
+    const float inkHalfWidth = signHalfWidth - 0.06f;
+    placard(ink, {{{-inkHalfWidth,signBottom + 0.04f,-3.747f}, {inkHalfWidth,signBottom + 0.04f,-3.747f},
+                   {inkHalfWidth,signTop - 0.04f,-3.747f}, {-inkHalfWidth,signTop - 0.04f,-3.747f}}}, {0,0,1}, stationSign);
     station.parts.insert(station.parts.end(), {
         {r.add(std::move(deck)), m.deck}, {r.add(std::move(concrete)), m.concrete},
         {r.add(std::move(panels)), m.enamel}, {r.add(std::move(metal)), m.metal},
@@ -618,10 +634,11 @@ ModelResource buildStation(Engine& engine, const Materials& m) {
     return model;
 }
 
-ModelResource buildRoom(Engine& engine, const Materials& m) {
+ModelResource buildRoom(Engine& engine, const Materials& m, bool tunnelEntrance) {
     MeshData concrete, housings, hardware, signs;
     const float depth = (roomEntry - roomBack) / 2.0f;
     const float middle = (roomBack + roomEntry) / 2.0f;
+    constexpr float shellOverlap = 0.08f;
     const auto wall = [&](Vec3 left, Vec3 right, Vec3 inward, int columns) {
         constexpr float reveal = 0.018f;
         constexpr float panelDepth = 0.038f;
@@ -636,13 +653,20 @@ ModelResource buildRoom(Engine& engine, const Materials& m) {
             return {left[0] + along[0] * u - inward[0] * inset, y,
                     left[2] + along[2] * u - inward[2] * inset};
         };
-        quad(concrete, {{point(0, 0, panelDepth), point(width, 0, panelDepth),
-                         point(width, roomHeight, panelDepth), point(0, roomHeight, panelDepth)}},
-             inward, {0.26f, 0.28f, 0.26f});
         // Keep the finished faces at the original wall plane so fixtures sit flush.
         for (std::size_t row = 0; row < panelColors.size(); ++row) {
             const float bottom = rowHeights[row];
             const float top = rowHeights[row + 1];
+            // Closed, slightly recessed joints give the seams a distinct material response.
+            constexpr float jointInset = 0.004f;
+            const float sealBottom = row == 0 ? bottom - shellOverlap : bottom;
+            const float sealTop = row + 1 == panelColors.size() ? top + shellOverlap : top;
+            auto seal = panelColors[row];
+            for (auto& channel : seal) channel *= 0.76f;
+            quad(concrete, {{point(-shellOverlap, sealBottom, jointInset),
+                             point(width + shellOverlap, sealBottom, jointInset),
+                             point(width + shellOverlap, sealTop, jointInset),
+                             point(-shellOverlap, sealTop, jointInset)}}, inward, seal);
             for (int column = 0; column < columns; ++column) {
                 const float u = (static_cast<float>(column) + 0.5f) * panelWidth;
                 const float halfWidth = (panelWidth - reveal) * 0.5f;
@@ -656,13 +680,23 @@ ModelResource buildRoom(Engine& engine, const Materials& m) {
             }
         }
     };
-    wall({-roomHalfWidth,0,roomBack}, {roomHalfWidth,0,roomBack}, {0,0,1}, 4);
+    if (tunnelEntrance) {
+        constexpr float width = TunnelRush::entranceHalfWidth + shellOverlap;
+        constexpr float header = (roomHeight - TunnelRush::entranceHeight) / 2.0f;
+        wall({-roomHalfWidth,0,roomBack}, {-width,0,roomBack}, {0,0,1}, 2);
+        wall({width,0,roomBack}, {roomHalfWidth,0,roomBack}, {0,0,1}, 2);
+        box(concrete, {0,TunnelRush::entranceHeight + header,roomBack - 0.038f},
+            {width + shellOverlap,header,0.038f}, {1.13f,1.10f,0.99f});
+    } else {
+        wall({-roomHalfWidth,0,roomBack}, {roomHalfWidth,0,roomBack}, {0,0,1}, 4);
+    }
     wall({roomHalfWidth,0,roomEntry}, {-roomHalfWidth,0,roomEntry}, {0,0,-1}, 4);
     wall({-roomHalfWidth,0,roomEntry}, {-roomHalfWidth,0,roomBack}, {1,0,0}, 3);
     wall({roomHalfWidth,0,roomBack}, {roomHalfWidth,0,roomEntry}, {-1,0,0}, 3);
 
-    box(concrete, {0,-0.15f,middle}, {roomHalfWidth,0.15f,depth}, {0.62f,0.63f,0.57f});
-    box(concrete, {0,roomHeight + 0.16f,middle}, {roomHalfWidth,0.16f,depth}, {0.76f,0.77f,0.69f});
+    box(concrete, {0,-0.15f,middle}, {roomHalfWidth + shellOverlap,0.15f,depth + shellOverlap}, {0.62f,0.63f,0.57f});
+    box(concrete, {0,roomHeight + 0.16f,middle}, {roomHalfWidth + shellOverlap,0.16f,depth + shellOverlap},
+        {0.76f,0.77f,0.69f});
     box(hardware, {0,0.017f,4.40f}, {roomHalfWidth,0.018f,0.076f}, {0.46f,0.48f,0.43f});
     for (float z : {roomBack + 0.12f, -0.6f, 3.65f, roomEntry - 0.12f}) {
         box(concrete, {0,4.37f,z}, {roomHalfWidth,0.15f,0.145f}, {0.66f,0.67f,0.60f});
@@ -673,7 +707,8 @@ ModelResource buildRoom(Engine& engine, const Materials& m) {
     }
     for (float side : {-1.0f, 1.0f}) {
         const float wallX = side * (roomHalfWidth - 0.063f);
-        box(housings, {wallX,0.11f,middle}, {0.065f,0.11f,depth}, {0.48f,0.50f,0.47f});
+        box(housings, {wallX + side * 0.015f,0.10f,middle},
+            {0.080f,0.12f,depth + 0.01f}, {0.48f,0.50f,0.47f});
         box(hardware, {wallX,3.46f,middle}, {0.051f,0.031f,depth}, {0.56f,0.55f,0.46f});
         box(housings, {side * 4.65f,4.28f,middle}, {0.33f,0.23f,depth}, {0.49f,0.53f,0.53f});
         for (float y : {3.53f, 3.60f}) {
@@ -920,7 +955,7 @@ ModelResource buildLightHousings(Engine& engine, const Materials& m) {
                            {r.add(std::move(safety)), m.safety}});
 }
 
-bool clearDeck(float x, float z, bool pedestals = false) {
+bool clearDeck(float x, float z, bool pulseMode = false) {
     if (std::abs(x) < 1.10f && std::abs(z - consolePosition[2]) < 0.84f) {
         return false;
     }
@@ -933,7 +968,7 @@ bool clearDeck(float x, float z, bool pedestals = false) {
             return false;
         }
     }
-    if (pedestals) {
+    if (pulseMode) {
         for (const auto zone : pulseZones) {
             const auto position = pedestalPosition(zone);
             if (std::hypot(x - position[0], z - position[2]) < pedestalClearance) return false;
@@ -1152,6 +1187,7 @@ struct Benchmark {
             peak.visibleObjects = std::max(peak.visibleObjects, frame.visibleObjects);
             peak.visibleMaterials = std::max(peak.visibleMaterials, frame.visibleMaterials);
             peak.textureBytes = std::max(peak.textureBytes, frame.textureBytes);
+            peak.renderTargetBytes = std::max(peak.renderTargetBytes, frame.renderTargetBytes);
             peak.shadowDraws = std::max(peak.shadowDraws, frame.shadowDraws);
         }
         previous = now;
@@ -1178,6 +1214,8 @@ struct Benchmark {
         std::printf(". Peak %zu visible objects, %zu parts, %zu materials, %zu draws, "
                     "%zu texture allocation bytes, %zu shadow draws.\n", peak.visibleObjects, peak.visibleParts,
                     peak.visibleMaterials, peak.draws, peak.textureBytes, peak.shadowDraws);
+        std::printf("Peak render target allocations: %.2f MiB.\n",
+                    static_cast<double>(peak.renderTargetBytes) / 1048576);
         if (resized) {
             std::fputs("Station benchmark invalid: the drawable must stay at 1920 x 1080.\n", stderr);
             return false;
@@ -1218,7 +1256,7 @@ bool runPumpStation(bool benchmark, bool checkBudgets) {
     if (!benchmark) loadStationBindings(engine);
     auto& r = engine.resources();
     const auto [pump, materials] = loadStationAssets(engine);
-    const auto station = buildStation(engine, materials);
+    const auto station = buildStation(engine, materials, !benchmark);
     const auto impeller = buildImpeller(engine, materials);
     const auto console = buildConsole(engine, materials);
     const auto housings = buildLightHousings(engine, materials);
@@ -1257,24 +1295,22 @@ bool runPumpStation(bool benchmark, bool checkBudgets) {
             {.position = lens, .rotation = {0,0,side * 0.32f}, .scale = {0.026f,0.104f,0.18f}}});
         scene.localLights[index] = {
             .position = {lens[0] - side * 0.07f, lens[1] - 0.03f, lens[2]},
-            .color = index == portWorkLight ? Vec3{0.54f,0.81f,1.0f} : Vec3{1.0f,0.83f,0.61f},
+            .color = index == portWorkLight ? Vec3{0.18f,0.76f,0.62f} : Vec3{1.0f,0.25f,0.10f},
             .range = 7.5f,
             .direction = {-side * 2.0f,-1.18f,-0.93f},
             .innerConeCos = 0.86f,
             .outerConeCos = 0.56f,
-            .bounce = 0.54f,
+            .bounce = 0.54f, .scattering = 0.95f,
         };
     }
     const auto beacon = scene.instances.size();
     scene.instances.push_back({beaconLens, {.position = beaconPosition}});
     scene.localLights[warningBeacon] = {
-        .position = beaconPosition, .color = {1.0f,0.16f,0.075f}, .range = 4.6f,
+        .position = beaconPosition, .color = {1.0f,0.035f,0.055f}, .range = 4.6f, .scattering = 0.85f,
     };
-    auto& inspectionLight = scene.localLights[flashlightLight];
-    inspectionLight = {.color = {0.90f,0.96f,1.0f}, .range = 17.0f,
-                       .innerConeCos = 0.974f, .outerConeCos = 0.893f, .castsShadow = true};
 
-    scene.instances.push_back({buildRoom(engine, materials)});
+    // The room shell still occludes fixtures. The directional source is an authored interior fill.
+    scene.instances.push_back({.model = buildRoom(engine, materials, !benchmark), .castsDirectionalShadow = false});
     if (benchmark) addHallFixtures(scene, engine, materials);
     const auto firstCeilingLamp = scene.instances.size();
     constexpr WalkCamera deckStart{.x = 0.0f, .y = deckEyeHeight, .z = 3.52f, .yaw = 0.0f, .pitch = 0.12f};
@@ -1287,28 +1323,38 @@ bool runPumpStation(bool benchmark, bool checkBudgets) {
         }
     }
     scene.light = {
-        .towardLight = {-0.35f,0.69f,0.61f}, .intensity = 0.27f, .ambient = 0.21f,
-        .color = {0.88f,0.95f,1.0f},
+        .towardLight = {-0.35f,0.69f,0.61f}, .intensity = 0.12f, .ambient = 0.09f,
+        .color = {0.41f,0.64f,1.0f}, .angularDiameter = 2.5f,
+        .specular = 0.85f, .scattering = 0.48f, .castsShadow = true,
     };
     for (std::size_t i = 0; i < ceilingFixtureDepths.size(); ++i) {
         scene.localLights[ceilingLight + i] = {
-            .position = {0,ceilingLightY - 0.095f,ceilingFixtureDepths[i]}, .range = 10.5f,
+            .position = {0,ceilingLightY - 0.095f,ceilingFixtureDepths[i]},
+            .color = i == 0 ? Vec3{0.39f,0.88f,0.64f} : Vec3{1.0f,0.18f,0.09f},
+            .range = 10.5f,
             .direction = {0,-1,0}, .innerConeCos = 0.86f, .outerConeCos = 0.39f,
             .castsShadow = i == 0, .halfExtent = {1.01f,0,0},
-            .bounce = 1.0f,
+            .bounce = 1.0f, .scattering = i == 0 ? 0.66f : 0.41f, .shadowRadius = 0.16f,
         };
     }
-    scene.atmosphere = {{0.025f,0.036f,0.042f}, 0.027f};
+    scene.atmosphere = {{0.012f,0.027f,0.033f}, 0.060f};
     scene.atmosphere.interior = {
         .enabled = true,
         .minimum = {-roomHalfWidth, 0.0f, roomBack}, .maximum = {roomHalfWidth, roomHeight, roomEntry},
         .floor = {0.36f, 0.40f, 0.42f}, .walls = {0.64f, 0.67f, 0.63f}, .ceiling = {0.77f, 0.89f, 1.02f},
     };
     const PostProcessing stationPost{
-        .filmic = true, .exposureEV = 0.43f, .ambientOcclusion = 0.92f, .bloom = 0.17f, .saturation = 1.02f,
-        .shadowTint = {0.96f, 1.01f, 1.04f}, .highlightTint = {1.02f, 1.0f, 0.95f},
-        .shadowContrast = 0.07f, .highlightCompression = 0.10f,
+        .filmic = true, .exposureEV = 0.10f, .ambientOcclusion = 0.92f, .bloom = 0.14f, .saturation = 0.94f,
+        .shadowTint = {0.85f, 0.98f, 1.08f}, .highlightTint = {1.02f, 1.0f, 0.95f},
+        .shadowContrast = 0.14f, .highlightCompression = 0.10f,
     };
+    scene.atmosphere.post = stationPost;
+    scene.atmosphere.graphics.shadows.filter = ShadowFilter::SoftLocal;
+    scene.atmosphere.graphics.shadows.resolution = 1024;
+    scene.atmosphere.graphics.shadows.contactLength = 0.28f;
+    scene.atmosphere.graphics.ambient.quality = RenderQuality::Medium;
+    scene.atmosphere.graphics.fog = {.quality = RenderQuality::Low, .heightFalloff = 0.33f,
+        .anisotropy = 0.39f, .sunTint = {0.65f, 0.80f, 1.0f}};
     constexpr float gameplayFov = 0.96f;
     scene.camera.verticalFov = gameplayFov;
     WalkCamera overview{.x = 1.43f, .y = 2.34f, .z = roomEntry - 0.50f, .yaw = -0.152f, .pitch = 0.064f};
@@ -1330,10 +1376,17 @@ bool runPumpStation(bool benchmark, bool checkBudgets) {
         }
     }
     WalkCamera pulseCamera = deckStart;
-    StationChallenge challenge;
+    StationChallenge challenge(benchmark ? nullptr : &engine.audio());
+    std::optional<StationAudio> audio;
+    if (!benchmark) audio.emplace(engine.audio());
+    StationAudio::Footsteps deckFeet, pulseFeet;
+    const auto walkWithSound = [&](WalkCamera& camera, WalkJump& jump, StationAudio::Footsteps& feet,
+                                   const FrameInput& input, bool pulseMode) {
+        const auto before = camera;
+        walkDeck(camera, jump, input, pulseMode);
+        audio->step(feet, before, camera, deckEyeHeight);
+    };
     bool onDeck = false;
-    bool flashlight = benchmark;
-    bool challengeFlashlight = true;
     bool powered = true;
     float power = 1.0f;
     float pulsePhase = 0.0f;
@@ -1341,13 +1394,20 @@ bool runPumpStation(bool benchmark, bool checkBudgets) {
     std::array<float, 2> rotorAngles{};
     const auto defaultLights = scene.localLights;
     const auto defaultOverhead = scene.light;
-    std::array<float, localLightCount> fullPower{3.8f, 3.55f, 5.5f, 32.0f};
-    LightControls lightControls;
+    constexpr std::array<float, localLightCount> fullPower{2.7f, 2.0f, 7.0f, 5.2f, 3.3f};
+    LightControls lightControls(scene.atmosphere);
     Benchmark measurement;
     RoomCinematic cinematic;
     bool cinematicRequested = false;
+    std::optional<TunnelRush> tunnel;
+    if (!benchmark) tunnel.emplace(engine, scene, roomBack);
     const auto skipHint = "Esc or " + engine.bindingName(InputAction::Cinematic) + "  Skip";
     const auto update = [&](Scene& world, const FrameInput& input) {
+        if (tunnel) {
+            const bool riding = tunnel->active();
+            tunnel->update(world, input);
+            if (riding) return;
+        }
         const bool wasShowing = cinematic.active();
         if (!benchmark) cinematic.update(input, std::exchange(cinematicRequested, false));
         const bool showing = cinematic.active();
@@ -1358,7 +1418,7 @@ bool runPumpStation(bool benchmark, bool checkBudgets) {
         if (!benchmark) {
             if (!gameplayLocked) {
                 if (challenge.active() && !challenge.selectionMenuOpen() && !togglingChallenge && !input.gameplayPaused) {
-                    walkDeck(pulseCamera, pulseJump, input, true);
+                    walkWithSound(pulseCamera, pulseJump, pulseFeet, input, true);
                 }
                 challenge.update(input, pulseCamera);
                 engine.setMouseActionMode(challenge.active(), challenge.selectionMenuOpen());
@@ -1390,7 +1450,7 @@ bool runPumpStation(bool benchmark, bool checkBudgets) {
         if (benchmark) {
             measurement.updateCamera(camera);
         } else if (!gameplayLocked && !playing && !togglingChallenge && onDeck && !input.gameplayPaused) {
-            walkDeck(camera, deckJump, input);
+            walkWithSound(camera, deckJump, deckFeet, input, false);
         } else if (!gameplayLocked && !playing && !togglingChallenge && !onDeck && !input.gameplayPaused) {
             camera.update(input);
             camera.x = std::clamp(camera.x, -roomHalfWidth + 0.27f, roomHalfWidth - 0.27f);
@@ -1407,15 +1467,6 @@ bool runPumpStation(bool benchmark, bool checkBudgets) {
             powered = !powered;
             pulsePhase = 0.0f;
         }
-        if (!benchmark && !gameplayLocked && !togglingChallenge && input.flashlightPressed) {
-            auto& enabled = playing ? challengeFlashlight : flashlight;
-            enabled = !enabled;
-        }
-        const float deckBlend = benchmark
-            ? std::clamp((measurement.seconds - 18.0f) / 12.0f, 0.0f, 1.0f)
-            : static_cast<float>(onDeck || playing);
-        fullPower[flashlightLight] = std::lerp(32.0f, 4.5f, deckBlend);
-
         const float dt = gameplayLocked ? 0.0f : input.deltaSeconds;
         roomSeconds = benchmark ? measurement.seconds : roomSeconds + dt;
         const float targetPower = playing ? challenge.pumpPower() : static_cast<float>(powered);
@@ -1432,6 +1483,11 @@ bool runPumpStation(bool benchmark, bool checkBudgets) {
             rotorAngles[index] = std::remainder(rotorAngles[index] + rotorSpeeds[index] * power * dt, turn);
             world.instances[firstRotor + index].transform.rotation[2] =
                 rotorAngles[index] + (showing ? rotorSpeeds[index] * cinematic.rotorTravel(index) : 0.0f);
+            if (audio) {
+                audio->fan(index, {.position = world.instances[firstRotor + index].transform.position,
+                                   .referenceDistance = 2.3f, .maxDistance = 16.0f},
+                           showing ? cinematic.online(index) : power);
+            }
             auto& tint = world.instances[firstLamp + index].tint;
             tint = playing ? challenge.lampTint(pulseZones[index]) : powered ? statusColor : inactiveLensColor;
             if (showing) {
@@ -1446,19 +1502,10 @@ bool runPumpStation(bool benchmark, bool checkBudgets) {
         }
         world.localLights[warningBeacon].intensity =
             (1.0f - outputPower) * warningPulse * fullPower[warningBeacon];
-        world.light.intensity = std::lerp(0.045f, defaultOverhead.intensity, outputPower);
+        world.light.intensity = std::lerp(0.018f, defaultOverhead.intensity, outputPower);
         world.light.ambient *= std::lerp(0.36f, 1.0f, outputPower);
 
-        const float pitchCos = std::cos(eye.pitch);
-        inspectionLight.position = {eye.x + 0.33f * std::cos(eye.yaw), eye.y - 0.19f,
-                                    eye.z + 0.33f * std::sin(eye.yaw)};
-        inspectionLight.direction = {std::sin(eye.yaw) * pitchCos, -std::sin(eye.pitch),
-                                     -std::cos(eye.yaw) * pitchCos};
-        inspectionLight.range = onDeck || playing ? 17.0f : 34.0f;
-        inspectionLight.intensity = (!showing && (playing ? challengeFlashlight : flashlight))
-            ? fullPower[flashlightLight] : 0.0f;
         if (showing) {
-            world.atmosphere.view = RenderView::Shaded;
             world.light.intensity *= 0.78f;
             world.localLights[portWorkLight].intensity *= std::lerp(0.73f, 1.20f, cinematic.online(0));
             world.localLights[starboardWorkLight].intensity *= std::lerp(0.52f, 1.30f, cinematic.online(1));
@@ -1467,9 +1514,23 @@ bool runPumpStation(bool benchmark, bool checkBudgets) {
                 .position = {0.0f,1.33f,2.16f}, .color = statusColor,
                 .intensity = 0.28f * (cinematic.online(0) + cinematic.online(1)), .range = 1.35f,
             };
-        } else {
-            lightControls.apply(world, fullPower, defaultOverhead.intensity, fluorescentOutput(roomSeconds));
         }
+        const float flicker = showing ? 1.0f : fluorescentOutput(roomSeconds);
+        const float level = world.light.intensity / defaultOverhead.intensity;
+        for (std::size_t i = 0; i < ceilingFixtureDepths.size(); ++i) {
+            auto& light = world.localLights[ceilingLight + i];
+            const float fixtureLevel = showing && i == 1 ? level * cinematic.frontFixture() : level * flicker;
+            light.intensity = fullPower[ceilingLight + i] * fixtureLevel;
+        }
+        lightControls.applyGraphics(world, showing);
+        if (!showing) lightControls.applyLighting(world, fullPower, defaultOverhead.intensity);
+
+        if (audio) {
+            const auto& warning = world.localLights[warningBeacon];
+            audio->alarm({.position = beaconPosition, .referenceDistance = 3.2f, .maxDistance = 16.0f},
+                         playing && !showing ? warning.intensity / fullPower[warningBeacon] : 0.0f);
+        }
+
         const auto tintLens = [&](std::size_t instance, PumpLight index) {
             const auto& light = world.localLights[index];
             const float brightness = std::clamp(light.intensity / fullPower[index], 0.0f, 1.0f);
@@ -1482,14 +1543,12 @@ bool runPumpStation(bool benchmark, bool checkBudgets) {
             tintLens(firstWorkLamp + index, index);
         }
         tintLens(beacon, warningBeacon);
-        const float level = world.light.intensity / defaultOverhead.intensity;
         for (std::size_t i = 0; i < ceilingFixtureDepths.size(); ++i) {
-            auto& light = world.localLights[ceilingLight + i];
-            const float fixtureLevel = showing && i == 1 ? level * cinematic.frontFixture() : level;
-            light.intensity = (i == 0 ? 7.6f : 8.9f) * fixtureLevel;
-            const Vec3 fixtureTint = i == 0 ? Vec3{0.89f,0.96f,1.0f} : Vec3{1.12f,0.98f,0.80f};
-            for (std::size_t channel = 0; channel < light.color.size(); ++channel) {
-                light.color[channel] = world.light.color[channel] * fixtureTint[channel];
+            const auto& light = world.localLights[ceilingLight + i];
+            const float fixtureLevel = light.intensity / fullPower[ceilingLight + i];
+            if (audio) {
+                audio->fixture(i, {.position = light.position, .referenceDistance = 2.6f, .maxDistance = 10.0f},
+                               fixtureLevel, showing && i == 1 ? cinematic.frontFixture() : flicker);
             }
             for (std::size_t tubeIndex = 0; tubeIndex < ceilingTubeOffsets.size(); ++tubeIndex) {
                 auto& tint = world.instances[firstCeilingLamp + i * ceilingTubeOffsets.size() + tubeIndex].tint;
@@ -1498,17 +1557,23 @@ bool runPumpStation(bool benchmark, bool checkBudgets) {
                 }
             }
         }
+        if (tunnel && !gameplayLocked && !playing && !togglingChallenge && !input.gameplayPaused &&
+            input.interactPressed && tunnel->atEntrance(camera)) {
+            tunnel->start(world, camera);
+        }
     };
     const auto overlay = [&](float fps, bool panelOpen, bool mouseCaptured, FrameControls& controls) {
         if (cinematic.active()) {
             cinematic.draw(skipHint.c_str());
             return;
         }
-        if (lightControls.draw(scene, fps, panelOpen, mouseCaptured, controls, engine, true)) {
+        const bool riding = tunnel && tunnel->active();
+        if (lightControls.draw(scene, fps, panelOpen, mouseCaptured, controls, engine, !riding)) {
             cinematicRequested = true;
             controls.closeMenu = true;
         }
         challenge.drawHud(pulseCamera, panelOpen, mouseCaptured, engine);
+        if (tunnel && !panelOpen && !challenge.active()) tunnel->drawHud(tunnel->atEntrance(onDeck ? deck : overview));
     };
     const auto sceneLoadMs = std::chrono::duration<double, std::milli>(Clock::now() - loadStarted).count();
     bool firstPresent = true;
@@ -1551,9 +1616,13 @@ bool runMaterialTest() {
                                                         0.62f + 0.89f * static_cast<float>(i / 3), 0.0f},
                                             .rotation = {-0.18f,-0.32f,0}}});
     }
-    scene.light = {.towardLight = {-0.32f,0.85f,0.42f}, .intensity = 0.95f, .ambient = 0.22f};
+    scene.light = {.towardLight = {-0.32f,0.85f,0.42f}, .intensity = 0.95f, .ambient = 0.22f,
+                   .castsShadow = true};
     scene.atmosphere.post = {.filmic = true, .ambientOcclusion = 0.75f, .bloom = 0.12f};
-    scene.localLights[flashlightLight] = {
+    scene.atmosphere.graphics.shadows.filter = ShadowFilter::Pcss;
+    scene.atmosphere.graphics.shadows.cascades = 3;
+    scene.atmosphere.graphics.shadows.contactLength = 0.35f;
+    scene.localLights[materialTestSpotlight] = {
         .position = {3.6f,4.5f,4.2f}, .color = {1.0f,0.92f,0.83f}, .intensity = 13.0f,
         .range = 14.0f, .direction = {-3.6f,-3.0f,-4.2f},
         .innerConeCos = 0.90f, .outerConeCos = 0.50f, .castsShadow = true,
@@ -1562,14 +1631,18 @@ bool runMaterialTest() {
     scene.camera.verticalFov = 0.90f;
     const auto defaultLight = scene.light;
     const auto defaultLocal = scene.localLights;
-    constexpr std::array powers{0.0f, 0.0f, 0.0f, 13.0f};
-    LightControls lightControls;
+    std::array<float, localLightCount> powers{};
+    powers[materialTestSpotlight] = scene.localLights[materialTestSpotlight].intensity;
+    const auto defaultPost = scene.atmosphere.post;
+    LightControls lightControls(scene.atmosphere);
     auto update = [&](Scene& world, const FrameInput& input) {
         if (!input.gameplayPaused) camera.update(input);
         world.camera.view = camera.view();
         world.light = defaultLight;
         world.localLights = defaultLocal;
-        lightControls.apply(world, powers, defaultLight.intensity, 1.0f);
+        world.atmosphere.post = defaultPost;
+        lightControls.applyGraphics(world);
+        lightControls.applyLighting(world, powers, defaultLight.intensity);
     };
     const auto sceneLoadMs = std::chrono::duration<double, std::milli>(Clock::now() - loadStarted).count();
     bool firstPresent = true;

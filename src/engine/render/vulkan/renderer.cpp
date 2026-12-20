@@ -12,9 +12,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <tuple>
 #include <utility>
 
@@ -25,7 +27,8 @@ using namespace vulkan;
 
 constexpr std::size_t framesInFlight = 2;
 constexpr uint32_t queriesPerFrame = 3;
-constexpr VkExtent2D shadowExtent{2048, 2048};
+constexpr int maxCascades = 4;
+constexpr int shadowSlots = maxCascades + static_cast<int>(maxLocalLights);
 constexpr VkFormat hdrFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr uint64_t acquireTimeoutNs = 100'000'000;
 using Clock = std::chrono::steady_clock;
@@ -84,25 +87,37 @@ struct alignas(16) SceneUniforms {
     float fogColor[4];
     float directionalColor[4];
     GpuLocalLight localLights[maxLocalLights];
-    Mat4 shadowViewProjection;
-    int32_t renderOptions[4];
+    Mat4 shadowMatrices[shadowSlots];
+    float cascadeEnds[4];
+    int32_t renderOptions[4]; // Cascade count, debug view, HDR output, interior probe.
     uint32_t probeBounceMask;
     uint32_t probeReflectionMask;
     uint32_t localLightCount;
-    uint32_t lightPadding;
+    uint32_t scatteringMask;
     float probeMinimum[4];
     float probeMaximum[4];
     float probeFloor[4];
     float probeWalls[4];
     float probeCeiling[4];
+    float shadowParameters[4]; // Filter, depth bias, normal bias, angular radius in radians.
+    float sunParameters[4]; // Specular, volumetric scattering, emissive, local shadow count.
+    float sky[4]; // Hemisphere sky tint, cubemap strength.
+    float ground[4]; // Hemisphere ground tint, probe strength.
+    float fogParameters[4]; // Height falloff, anisotropy, base height, ray distance cap.
+    float fogSunTint[4];
+    float viewRows[3][4];
+    float cascadeBlendStarts[4];
+    float cameraProjection[4];
+    float contactParameters[4];
 };
 
-static_assert(maxLocalLights == 7);
+static_assert(maxLocalLights == 8 && maxCascades == 4);
 static_assert(sizeof(GpuLocalLight) == 80);
 static_assert(offsetof(SceneUniforms, localLights) == 128);
-static_assert(offsetof(SceneUniforms, shadowViewProjection) == 688);
-static_assert(offsetof(SceneUniforms, probeBounceMask) == 768);
-static_assert(sizeof(SceneUniforms) == 864);
+static_assert(offsetof(SceneUniforms, shadowMatrices) == 768);
+static_assert(offsetof(SceneUniforms, viewRows) == 1760);
+static_assert(offsetof(SceneUniforms, cameraProjection) == 1824);
+static_assert(sizeof(SceneUniforms) == 1856);
 
 struct CompositeConstants {
     float projection[4];
@@ -110,24 +125,96 @@ struct CompositeConstants {
     float shadowTint[4];
     float highlightTint[4];
     int32_t options[4];
+    float screenEffects[4]; // AO radius and direct influence, unused, volumetric steps.
+    int32_t modes[4]; // AO method, AO quality, auto exposure, tone mapper.
 };
 
 struct BloomConstants {
     float blurAxis[2];
     float exposure;
     int32_t prefilter;
+    int32_t automatic;
 };
 
-static_assert(sizeof(CompositeConstants) == 80 && sizeof(BloomConstants) == 16);
+struct ExposureConstants {
+    float minimum, maximum, response, hasHistory;
+};
+
+static_assert(sizeof(CompositeConstants) == 112 && sizeof(BloomConstants) == 20);
+
+Mat4 lightView(const float* direction) {
+    const float yaw = std::atan2(direction[0], -direction[2]);
+    const float pitch = std::atan2(-direction[1], std::hypot(direction[0], direction[2]));
+    return Mat4::rotationX(pitch) * Mat4::rotationY(yaw);
+}
+
+void makeDirectionalShadows(SceneUniforms& uniforms, const Camera& camera, const Mat4& projection,
+                            const DirectionalLight& light, const ShadowSettings& settings, int resolution) {
+    if (settings.filter == ShadowFilter::Off || !light.castsShadow ||
+        uniforms.directionalColor[3] <= 0.0f) return;
+    const float far = std::min(camera.farPlane, settings.distance);
+    if (far <= camera.nearPlane) return;
+    const int count = std::clamp(settings.cascades, 1, maxCascades);
+    const float direction[]{-light.towardLight[0], -light.towardLight[1], -light.towardLight[2]};
+    const Mat4 view = lightView(direction);
+    const float slopeX = 1.0f / projection.columns[0][0];
+    const float slopeY = 1.0f / projection.columns[1][1];
+    const auto& cameraForward = uniforms.viewRows[2];
+    const auto& eye = uniforms.eyeAndFogDensity;
+    float near = camera.nearPlane;
+    float previousSplit = near;
+    for (int i = 0; i < count; ++i) {
+        const float ratio = static_cast<float>(i + 1) / static_cast<float>(count);
+        const float split = std::lerp(std::lerp(camera.nearPlane, far, ratio),
+            camera.nearPlane * std::pow(far / camera.nearPlane, ratio),
+            std::clamp(settings.splitLambda, 0.0f, 1.0f));
+        const float middle = (near + split) * 0.5f;
+        // A sphere gives each cascade stable XY bounds as the camera turns.
+        const float radius = std::ceil(16.0f * std::hypot(split * slopeX, split * slopeY,
+                                                        split - middle)) / 16.0f;
+        const float pixels = static_cast<float>(resolution);
+        const float guardedRadius = radius / (1.0f - 36.0f / pixels);
+        const float texel = 2.0f * guardedRadius / pixels;
+        float center[3]{};
+        for (int row = 0; row < 3; ++row) {
+            for (int axis = 0; axis < 3; ++axis) {
+                center[row] += view.columns[axis][row] * (eye[axis] - middle * cameraForward[axis]);
+            }
+        }
+        center[0] = std::round(center[0] / texel) * texel;
+        center[1] = std::round(center[1] / texel) * texel;
+        const float halfDepth = radius + std::min(far, 45.0f);
+        const float depthStep = 2.0f * halfDepth / 65535.0f;
+        center[2] = std::round(center[2] / depthStep) * depthStep;
+        // Retain upstream casters outside the camera slice.
+        const Mat4 ortho{{{1.0f / guardedRadius, 0, 0, 0},
+                          {0, -1.0f / guardedRadius, 0, 0},
+                          {0, 0, -0.5f / halfDepth, 0},
+                          {-center[0] / guardedRadius, center[1] / guardedRadius,
+                           0.5f + center[2] * (0.5f / halfDepth), 1}}};
+        uniforms.shadowMatrices[i] = ortho * view;
+        uniforms.cascadeEnds[i] = split;
+        // Fit the next map from the exact start of the transition used by the shader.
+        near = std::lerp(previousSplit, split, 0.78f);
+        uniforms.cascadeBlendStarts[i] = near;
+        previousSplit = split;
+    }
+    uniforms.renderOptions[0] = count;
+}
 
 SceneUniforms makeSceneUniforms(const Camera& camera, const Mat4& projection, const DirectionalLight& light,
                                 const std::array<LocalLight, maxLocalLights>& localLights,
-                                const Atmosphere& atmosphere) {
+                                const Atmosphere& atmosphere, int shadowResolution, VkFormat localDepthFormat) {
     SceneUniforms uniforms{};
-    uniforms.renderOptions[0] = -1;
+    const auto& graphics = atmosphere.graphics;
+    const auto& shadows = graphics.shadows;
+    const auto& ambient = graphics.ambient;
+    const auto& fog = graphics.fog;
+    const auto& exposure = graphics.exposure;
     uniforms.renderOptions[1] = static_cast<int32_t>(atmosphere.view);
     uniforms.renderOptions[2] = atmosphere.post.filmic || atmosphere.post.bloom > 0.0f ||
-                                atmosphere.post.exposureEV != 0.0f;
+                                atmosphere.post.exposureEV != 0.0f || exposure.automatic ||
+                                exposure.compensation != 0.0f || exposure.manualEV100 != 0.0f || exposure.toneMapping != ToneMapping::Scene;
     const auto& probe = atmosphere.interior;
     uniforms.renderOptions[3] = probe.enabled;
     for (std::size_t axis = 0; axis < 3; ++axis) {
@@ -138,7 +225,35 @@ SceneUniforms makeSceneUniforms(const Camera& camera, const Mat4& projection, co
     std::ranges::copy(probe.floor, uniforms.probeFloor);
     std::ranges::copy(probe.walls, uniforms.probeWalls);
     std::ranges::copy(probe.ceiling, uniforms.probeCeiling);
+    uniforms.probeMinimum[3] = std::max(ambient.probeBlend, 0.001f);
+    uniforms.shadowParameters[0] = static_cast<float>(shadows.filter);
+    uniforms.shadowParameters[1] = std::max(0.0f, shadows.depthBias);
+    uniforms.shadowParameters[2] = std::max(0.0f, shadows.normalBias);
+    uniforms.shadowParameters[3] = std::clamp(light.angularDiameter, 0.0f, 20.0f) * 0.0087266463f;
+    uniforms.sunParameters[0] = std::max(0.0f, light.specular);
+    uniforms.sunParameters[1] = std::max(0.0f, light.scattering);
+    uniforms.sunParameters[2] = std::max(0.0f, exposure.emissive);
+    std::ranges::copy(ambient.sky, uniforms.sky);
+    std::ranges::copy(ambient.ground, uniforms.ground);
+    uniforms.sky[3] = std::max(0.0f, ambient.environment);
+    uniforms.ground[3] = std::max(0.0f, ambient.probeIntensity);
+    uniforms.fogParameters[0] = std::max(0.0f, fog.heightFalloff);
+    uniforms.fogParameters[1] = std::clamp(fog.anisotropy, -0.85f, 0.85f);
+    uniforms.fogParameters[2] = probe.enabled ? probe.minimum[1] : 0.0f;
+    uniforms.fogParameters[3] = std::min(camera.farPlane, 48.0f);
+    std::ranges::copy(fog.sunTint, uniforms.fogSunTint);
+    // Forward fog is bypassed only when the volume pass is active.
+    uniforms.fogColor[3] = fog.quality != RenderQuality::Off && atmosphere.density > 0.0f;
     uniforms.viewProjection = projection * camera.view;
+    uniforms.cameraProjection[0] = 1.0f / projection.columns[0][0];
+    uniforms.cameraProjection[1] = 1.0f / projection.columns[1][1];
+    uniforms.cameraProjection[2] = projection.columns[3][2];
+    uniforms.cameraProjection[3] = projection.columns[2][2];
+    const bool surfaceLighting = atmosphere.view == RenderView::Shaded ||
+        atmosphere.view == RenderView::Direct || atmosphere.view == RenderView::Shadows;
+    uniforms.contactParameters[0] = surfaceLighting ? std::max(shadows.contactLength, 0.0f) : 0.0f;
+    uniforms.contactParameters[1] = camera.nearPlane;
+    uniforms.contactParameters[2] = shadows.filter == ShadowFilter::SoftLocal ? 4.0f : 5.0f;
     const auto& direction = light.towardLight;
     const float length = std::hypot(direction[0], direction[1], direction[2]);
     uniforms.directionAndAmbient[3] = std::max(light.ambient, 0.0f);
@@ -148,6 +263,10 @@ SceneUniforms makeSceneUniforms(const Camera& camera, const Mat4& projection, co
             uniforms.directionAndAmbient[axis] =
                 (direction[axis] / length) * std::max(light.intensity, 0.0f);
         }
+        auto& toward = uniforms.directionAndAmbient;
+        uniforms.directionalColor[3] = std::sqrt(toward[0] * toward[0] + toward[1] * toward[1] + toward[2] * toward[2]);
+        const float divisor = std::max(uniforms.directionalColor[3], 0.00001f);
+        for (std::size_t axis = 0; axis < 3; ++axis) toward[axis] /= divisor;
     }
     // World-space eye is -R^T * t for a rigid view matrix.
     const auto& view = camera.view.columns;
@@ -156,16 +275,30 @@ SceneUniforms makeSceneUniforms(const Camera& camera, const Mat4& projection, co
                                              view[axis][1] * view[3][1] +
                                              view[axis][2] * view[3][2]);
         uniforms.fogColor[axis] = atmosphere.color[axis];
+        for (std::size_t row = 0; row < 3; ++row) uniforms.viewRows[row][axis] = view[axis][row];
     }
     uniforms.eyeAndFogDensity[3] = std::max(atmosphere.density, 0.0f);
 
+    const bool volumeOnly = atmosphere.view == RenderView::Volumetrics;
+    const bool volumeDebug = volumeOnly && uniforms.fogColor[3] > 0.0f;
+    if (surfaceLighting || atmosphere.view == RenderView::Cascades ||
+        (volumeDebug && uniforms.sunParameters[1] > 0.0f)) {
+        makeDirectionalShadows(uniforms, camera, projection, light, shadows, shadowResolution);
+    }
+    if (!surfaceLighting && !volumeDebug && atmosphere.view != RenderView::Indirect &&
+        atmosphere.view != RenderView::LightHeatmap) return uniforms;
+
+    int localShadows = 0;
     for (const auto& local : localLights) {
-        if (!(local.intensity > 0.0f && local.range > 0.0f)) {
+        if (!(local.intensity > 0.0f && local.range > 0.0f && std::isfinite(local.range)) ||
+            (volumeOnly && !(local.scattering > 0.0f))) {
             continue;
         }
-        const float directionLength = std::hypot(local.direction[0], local.direction[1],
-                                                 local.direction[2]);
-        const bool spotlight = local.outerConeCos > -1.0f;
+        const bool spotlight = local.type == LocalLightType::Spot ||
+                               (local.type == LocalLightType::Authored && local.outerConeCos > -1.0f);
+        const bool tube = local.type == LocalLightType::Tube || local.type == LocalLightType::Authored;
+        const float directionLength = spotlight ?
+            std::hypot(local.direction[0], local.direction[1], local.direction[2]) : 0.0f;
         if (spotlight && !(directionLength > 0.0f && std::isfinite(directionLength))) {
             continue;
         }
@@ -173,14 +306,16 @@ SceneUniforms makeSceneUniforms(const Camera& camera, const Mat4& projection, co
         const uint32_t bit = 1u << index;
         auto& gpu = uniforms.localLights[index];
         std::copy(local.position.begin(), local.position.end(), gpu.positionAndRangeSquared);
-        const float halfLength = std::hypot(local.halfExtent[0], local.halfExtent[1], local.halfExtent[2]);
+        const float halfLength = tube ? std::hypot(local.halfExtent[0], local.halfExtent[1], local.halfExtent[2]) : 0.0f;
         gpu.axisAndHalfLength[3] = halfLength;
         gpu.probe[0] = 0.13f * std::max(local.bounce, 0.0f);
-        gpu.probe[1] = std::min(halfLength / 0.001f, 1.0f);
+        gpu.probe[1] = std::clamp(local.shadowRadius, 0.0f, 1.0f);
+        gpu.probe[2] = std::max(local.scattering, 0.0f);
+        if (gpu.probe[2] > 0.0f) uniforms.scatteringMask |= bit;
         if (local.bounce > 0.0f) uniforms.probeBounceMask |= bit;
         if (halfLength > 0.0f) uniforms.probeReflectionMask |= bit;
         gpu.positionAndRangeSquared[3] = local.range * local.range;
-        gpu.colorAndOuterCone[3] = spotlight ? std::min(local.outerConeCos, 0.999f) : -1.0f;
+        gpu.colorAndOuterCone[3] = spotlight ? std::clamp(local.outerConeCos, 0.018f, 0.999f) : -1.0f;
         gpu.directionAndInnerCone[3] = std::clamp(local.innerConeCos,
                                                   gpu.colorAndOuterCone[3] + 0.001f, 1.0f);
         for (std::size_t axis = 0; axis < 3; ++axis) {
@@ -190,20 +325,25 @@ SceneUniforms makeSceneUniforms(const Camera& camera, const Mat4& projection, co
                 gpu.directionAndInnerCone[axis] = local.direction[axis] / directionLength;
             }
         }
-        constexpr float shadowNear = 0.08f;
+        // Keep perspective precision on devices limited to 16-bit depth.
+        const float shadowNear = localDepthFormat == VK_FORMAT_D16_UNORM ? 0.08f :
+            std::clamp(0.008f * local.range, 0.01f, 0.04f);
         const float cone = gpu.colorAndOuterCone[3];
-        if (uniforms.renderOptions[0] == -1 && local.castsShadow && cone > 0.0f &&
-            local.range > shadowNear && std::isfinite(local.range)) {
-            const auto& d = gpu.directionAndInnerCone;
-            const float yaw = std::atan2(d[0], -d[2]);
-            const float pitch = std::atan2(-d[1], std::hypot(d[0], d[2]));
+        if ((surfaceLighting || volumeDebug) && shadows.filter != ShadowFilter::Off &&
+            localShadows < std::clamp(shadows.localLimit, 0, static_cast<int>(maxLocalLights)) &&
+            local.castsShadow && spotlight && local.range > shadowNear) {
             const auto& p = local.position;
-            uniforms.shadowViewProjection = Mat4::perspective(2.0f * std::acos(cone), 1.0f,
-                shadowNear, local.range) * Mat4::rotationX(pitch) * Mat4::rotationY(yaw) *
+            auto spotProjection = Mat4::perspective(2.0f * std::acos(cone), 1.0f, shadowNear, local.range + 0.04f);
+            // Keep filtering taps inside the map at the outer edge of a spotlight.
+            const float guardScale = 1.0f - 28.0f / static_cast<float>(std::min(shadowResolution, 2048));
+            spotProjection.columns[0][0] *= guardScale;
+            spotProjection.columns[1][1] *= guardScale;
+            uniforms.shadowMatrices[maxCascades + localShadows] = spotProjection * lightView(gpu.directionAndInnerCone) *
                 Mat4::translation(-p[0], -p[1], -p[2]);
-            uniforms.renderOptions[0] = static_cast<int32_t>(index);
+            gpu.probe[3] = static_cast<float>(++localShadows);
         }
     }
+    uniforms.sunParameters[3] = static_cast<float>(localShadows);
     return uniforms;
 }
 
@@ -285,7 +425,6 @@ struct Frame {
     VkDescriptorSet sceneSet{};
     bool hasTimestamps{};
     bool hadShadowPass{};
-    bool shadowInitialized{};
 };
 
 struct Bounds {
@@ -323,7 +462,9 @@ uint32_t directLightMask(const Bounds& bounds, const Mat4& model, const SceneUni
             centerSquared += delta * delta;
             axial += delta * light.directionAndInnerCone[axis];
         }
-        if (nearestSquared > light.positionAndRangeSquared[3]) continue;
+        const float reach = std::sqrt(light.positionAndRangeSquared[3]) +
+            (light.colorAndOuterCone[3] < 0.0f ? light.axisAndHalfLength[3] : 0.0f);
+        if (nearestSquared > reach * reach) continue;
 
         const float outer = light.colorAndOuterCone[3];
         if (outer > 0.0f) {
@@ -383,52 +524,69 @@ constexpr VkImageSubresourceRange depthRange{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0,
 constexpr VkImageSubresourceRange colorRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 constexpr VkImageLayout depthLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
-VkSampleCountFlagBits framebufferSamples(const Context& context, VkFormat color) {
+VkSampleCountFlags framebufferSampleCounts(const Context& context) {
     const auto supported = [&](VkFormat format, VkImageUsageFlags usage) {
         VkImageFormatProperties properties{};
         const auto result = vkGetPhysicalDeviceImageFormatProperties(context.physicalDevice, format,
             VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &properties);
         return result == VK_SUCCESS ? properties.sampleCounts : VkSampleCountFlags{0};
     };
-    const auto counts = supported(color, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &
-                        supported(context.depthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
-    if (counts & VK_SAMPLE_COUNT_4_BIT) return VK_SAMPLE_COUNT_4_BIT;
-    if (counts & VK_SAMPLE_COUNT_2_BIT) return VK_SAMPLE_COUNT_2_BIT;
-    return VK_SAMPLE_COUNT_1_BIT;
+    return supported(hdrFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) &
+           supported(context.depthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                                         VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT);
 }
 
 class RenderTarget {
 public:
     RenderTarget(const Context& context, VkExtent2D extent, const std::string& label,
                  VkFormat format, VkImageUsageFlags usage, VkImageSubresourceRange range,
-                 VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT)
+                 VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT,
+                 uint32_t shadowLayers = 0, bool transient = false)
         : RenderTarget(context) {
         auto imageInfo = info<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
         imageInfo.imageType = VK_IMAGE_TYPE_2D;
         imageInfo.format = format;
         imageInfo.extent = {extent.width, extent.height, 1};
         imageInfo.mipLevels = 1;
-        imageInfo.arrayLayers = 1;
+        imageInfo.arrayLayers = std::max(shadowLayers, 1u);
         imageInfo.samples = samples;
         imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
         imageInfo.usage = usage;
         VmaAllocationCreateInfo allocationInfo{};
         allocationInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        if (transient) {
+            imageInfo.usage |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+            allocationInfo.preferredFlags = VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+        }
+        VmaAllocationInfo allocated{};
         check(vmaCreateImage(context.allocator, &imageInfo, &allocationInfo,
-                             &image, &allocation_, nullptr), "Allocate render target image");
+                             &image, &allocation_, &allocated), "Allocate render target image");
+        bytes = allocated.size;
 
         auto viewInfo = info<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
         viewInfo.image = image;
-        viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        viewInfo.viewType = shadowLayers ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
         viewInfo.format = format;
         viewInfo.subresourceRange = range;
+        viewInfo.subresourceRange.layerCount = imageInfo.arrayLayers;
         check(context.vk.vkCreateImageView(context.device, &viewInfo, nullptr, &view),
               "Create render target image view");
+        if (shadowLayers) {
+            layerViews.resize(shadowLayers);
+            viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            viewInfo.subresourceRange.layerCount = 1;
+            for (uint32_t i = 0; i < shadowLayers; ++i) {
+                viewInfo.subresourceRange.baseArrayLayer = i;
+                check(context.vk.vkCreateImageView(context.device, &viewInfo, nullptr, &layerViews[i]),
+                      "Create shadow layer view");
+            }
+        }
         context.name(VK_OBJECT_TYPE_IMAGE, image, label.c_str());
         context.name(VK_OBJECT_TYPE_IMAGE_VIEW, view, (label + " view").c_str());
     }
 
     ~RenderTarget() {
+        for (const auto layer : layerViews) context_.vk.vkDestroyImageView(context_.device, layer, nullptr);
         context_.vk.vkDestroyImageView(context_.device, view, nullptr);
         if (image) {
             vmaDestroyImage(context_.allocator, image, allocation_);
@@ -440,6 +598,8 @@ public:
 
     VkImage image{};
     VkImageView view{};
+    VkDeviceSize bytes{};
+    std::vector<VkImageView> layerViews;
 
 private:
     explicit RenderTarget(const Context& context) : context_(context) {}
@@ -447,14 +607,50 @@ private:
     VmaAllocation allocation_{};
 };
 
+struct ShadowCaster {
+    std::size_t mesh;
+    Mat4 model;
+};
+
+struct ShadowLayer {
+    Mat4 matrix;
+    std::vector<ShadowCaster> casters;
+    bool valid{};
+};
+
+struct ShadowTarget {
+    std::unique_ptr<RenderTarget> image;
+    std::vector<ShadowLayer> layers;
+    uint32_t resolution{};
+    bool initialized{};
+};
+
+bool sameMatrix(const Mat4& a, const Mat4& b) {
+    return std::memcmp(a.columns, b.columns, sizeof(a.columns)) == 0;
+}
+
+struct ContactTarget {
+    std::unique_ptr<RenderTarget> depth;
+    VkExtent2D extent{};
+    bool initialized{};
+};
+
+struct ScreenFeatures {
+    bool depth{}, bloom{}, volume{}, exposure{};
+    bool operator==(const ScreenFeatures&) const = default;
+};
+
 struct FrameTargets {
     std::unique_ptr<RenderTarget> color, depth, msaaColor, msaaDepth;
     std::array<std::unique_ptr<RenderTarget>, 2> bloom;
+    std::unique_ptr<RenderTarget> volume;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    ScreenFeatures features;
 };
 
 struct ScreenDescriptors {
     std::array<VkDescriptorSet, 3> bloomSources{}; // Scene, first bloom image, second bloom image.
-    VkDescriptorSet composite{};
+    VkDescriptorSet composite{}, meter{};
 };
 
 constexpr VkPipelineStageFlags2 colorStage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -507,7 +703,7 @@ void setViewport(const Context& context, VkCommandBuffer commands, VkRect2D area
     context.vk.vkCmdSetScissor(commands, 0, 1, &area);
 }
 
-VkExtent2D bloomExtent(VkExtent2D extent) {
+VkExtent2D quarterExtent(VkExtent2D extent) {
     return {(extent.width + 3) / 4, (extent.height + 3) / 4};
 }
 
@@ -544,9 +740,13 @@ struct Renderer::Impl {
         context.vk.vkDestroyFence(context.device, uploadComplete, nullptr);
         context.vk.vkDestroyCommandPool(context.device, commandPool, nullptr);
         context.vk.vkDestroyQueryPool(context.device, timestampPool, nullptr);
-        pipeline.reset();
+        for (auto& pipeline : opaquePipelines) pipeline.reset();
         shadowPipeline.reset();
+        localShadowPipeline.reset();
+        contactPipeline.reset();
         bloomPipeline.reset();
+        volumePipeline.reset();
+        exposurePipeline.reset();
         compositePipeline.reset();
         context.vk.vkDestroyDescriptorPool(context.device, screenPool, nullptr);
         context.vk.vkDestroyDescriptorSetLayout(context.device, bloomLayout, nullptr);
@@ -644,24 +844,27 @@ struct Renderer::Impl {
         const VkDescriptorSetLayoutBinding bindings[]{
             {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-            {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+            {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
         auto layout = info<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
         layout.pBindings = bindings;
-        layout.bindingCount = 1;
+        layout.bindingCount = 2;
         check(vk.vkCreateDescriptorSetLayout(context.device, &layout, nullptr, &bloomLayout),
               "Create bloom descriptor layout");
         layout.bindingCount = static_cast<uint32_t>(std::size(bindings));
         check(vk.vkCreateDescriptorSetLayout(context.device, &layout, nullptr, &compositeLayout),
               "Create composite descriptor layout");
 
-        const VkDescriptorPoolSize sizes{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6 * framesInFlight};
+        const VkDescriptorPoolSize sizes{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 13 * framesInFlight};
         auto pool = info<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
-        pool.maxSets = 4 * framesInFlight;
+        pool.maxSets = 5 * framesInFlight;
         pool.poolSizeCount = 1;
         pool.pPoolSizes = &sizes;
         check(vk.vkCreateDescriptorPool(context.device, &pool, nullptr, &screenPool), "Create screen descriptor pool");
-        for (auto& frame : screenDescriptors) {
-            const VkDescriptorSetLayout layouts[]{bloomLayout, bloomLayout, bloomLayout, compositeLayout};
+        for (std::size_t i = 0; i < framesInFlight; ++i) {
+            auto& frame = screenDescriptors[i];
+            const VkDescriptorSetLayout layouts[]{bloomLayout, bloomLayout, bloomLayout, compositeLayout, bloomLayout};
             VkDescriptorSet sets[std::size(layouts)]{};
             auto allocate = info<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
             allocate.descriptorPool = screenPool;
@@ -670,17 +873,26 @@ struct Renderer::Impl {
             check(vk.vkAllocateDescriptorSets(context.device, &allocate, sets), "Allocate fullscreen descriptor sets");
             std::copy_n(sets, frame.bloomSources.size(), frame.bloomSources.begin());
             frame.composite = sets[3];
+            frame.meter = sets[4];
         }
-        bloomPipeline = std::make_unique<ScreenPipeline>(context, ScreenPass::Bloom, hdrFormat,
-                                                         bloomLayout, static_cast<uint32_t>(sizeof(BloomConstants)));
     }
 
     void updateScreenDescriptors(std::size_t index, const FrameTargets& targets) const {
         const auto& sets = screenDescriptors[index];
         const VkDescriptorImageInfo color{screenSampler, targets.color->view, sampledLayout};
-        const VkDescriptorImageInfo depth{shadowSampler, targets.depth->view, sampledLayout};
-        const VkDescriptorImageInfo bloom0{screenSampler, targets.bloom[0]->view, sampledLayout};
-        const VkDescriptorImageInfo bloom1{screenSampler, targets.bloom[1]->view, sampledLayout};
+        // A dynamically disabled binding still needs a valid descriptor. The opaque color
+        // is already readable wherever a fullscreen pass can bind these sets.
+        const auto viewOrColor = [&](const auto& target) { return target ? target->view : color.imageView; };
+        const VkDescriptorImageInfo depth{shadowSampler,
+            targets.features.depth ? targets.depth->view : color.imageView, sampledLayout};
+        const VkDescriptorImageInfo bloom0{screenSampler, viewOrColor(targets.bloom[0]), sampledLayout};
+        const VkDescriptorImageInfo bloom1{screenSampler, viewOrColor(targets.bloom[1]), sampledLayout};
+        const VkDescriptorImageInfo volume{screenSampler, viewOrColor(targets.volume), sampledLayout};
+        const VkDescriptorImageInfo exposure{screenSampler,
+            targets.features.exposure ? exposureTargets[index]->view : color.imageView, sampledLayout};
+        const auto previous = (index + framesInFlight - 1) % framesInFlight;
+        const VkDescriptorImageInfo history{screenSampler,
+            targets.features.exposure ? exposureTargets[previous]->view : color.imageView, sampledLayout};
         const auto write = [](VkDescriptorSet set, uint32_t binding, const VkDescriptorImageInfo& image) {
             auto descriptor = info<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
             descriptor.dstSet = set;
@@ -693,7 +905,10 @@ struct Renderer::Impl {
         const VkWriteDescriptorSet writes[]{
             write(sets.bloomSources[0], 0, color), write(sets.bloomSources[1], 0, bloom0),
             write(sets.bloomSources[2], 0, bloom1), write(sets.composite, 0, color),
-            write(sets.composite, 1, depth), write(sets.composite, 2, bloom0)};
+            write(sets.composite, 1, depth), write(sets.composite, 2, bloom0),
+            write(sets.composite, 3, volume), write(sets.composite, 4, exposure),
+            write(sets.bloomSources[0], 1, exposure), write(sets.bloomSources[1], 1, color),
+            write(sets.bloomSources[2], 1, color), write(sets.meter, 0, color), write(sets.meter, 1, history)};
         context.vk.vkUpdateDescriptorSets(context.device, static_cast<uint32_t>(std::size(writes)), writes, 0, nullptr);
     }
 
@@ -707,7 +922,10 @@ struct Renderer::Impl {
             {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
              VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
-            {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+            {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
         auto layoutInfo = info<VkDescriptorSetLayoutCreateInfo>(
             VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
         layoutInfo.bindingCount = static_cast<uint32_t>(std::size(bindings));
@@ -718,7 +936,7 @@ struct Renderer::Impl {
         const VkDescriptorPoolSize sizes[]{
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, framesInFlight},
             {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, framesInFlight},
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, framesInFlight}};
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * framesInFlight}};
         auto poolInfo = info<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
         poolInfo.maxSets = framesInFlight;
         poolInfo.poolSizeCount = static_cast<uint32_t>(std::size(sizes));
@@ -739,9 +957,6 @@ struct Renderer::Impl {
         for (std::size_t index = 0; index < frames.size(); ++index) {
             auto& frame = frames[index];
             const std::string label = "Frame " + std::to_string(index);
-            shadowTargets[index] = std::make_unique<RenderTarget>(context, shadowExtent,
-                label + " spotlight shadow map", context.depthFormat,
-                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, depthRange);
             frame.sceneUniforms = std::make_unique<Buffer>(context, (label + " scene uniforms").c_str(),
                 sizeof(SceneUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO,
                 VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
@@ -754,23 +969,70 @@ struct Renderer::Impl {
             write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
             write.pBufferInfo = &buffer;
             vk.vkUpdateDescriptorSets(context.device, 1, &write, 0, nullptr);
-            const VkDescriptorImageInfo shadow{shadowSampler, shadowTargets[index]->view,
-                                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            write.dstBinding = 2;
-            write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            write.pBufferInfo = nullptr;
-            write.pImageInfo = &shadow;
-            vk.vkUpdateDescriptorSets(context.device, 1, &write, 0, nullptr);
         }
     }
 
+    void updateSceneImage(const Frame& frame, uint32_t binding, VkSampler sampler, VkImageView view) const {
+        const VkDescriptorImageInfo image{sampler, view, sampledLayout};
+        auto write = info<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+        write.dstSet = frame.sceneSet;
+        write.dstBinding = binding;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        write.pImageInfo = &image;
+        context.vk.vkUpdateDescriptorSets(context.device, 1, &write, 0, nullptr);
+    }
+
+    void prepareShadowTarget(ShadowTarget& target, uint32_t count, uint32_t resolution,
+                             uint32_t binding, bool enabled) {
+        const auto format = binding == 2 ? shadowFormat : context.depthFormat;
+        if (count > 0) {
+            auto& pipeline = format == shadowFormat ? shadowPipeline : localShadowPipeline;
+            if (!pipeline) pipeline = std::make_unique<ScenePipeline>(context, VK_FORMAT_UNDEFINED,
+                format, sceneLayout, VK_NULL_HANDLE);
+        }
+        if (count == 0) {
+            if (target.image && (enabled || target.resolution == 1)) return;
+            resolution = 1;
+            count = 1;
+        }
+        if (target.image && target.resolution == resolution && target.image->layerViews.size() >= count) return;
+        auto replacement = std::make_unique<RenderTarget>(context, VkExtent2D{resolution, resolution},
+            binding == 2 ? "Directional shadow maps" : "Local shadow maps",
+            format,
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            depthRange, VK_SAMPLE_COUNT_1_BIT, count);
+        updateSceneImage(frames[frameIndex], binding, shadowSampler, replacement->view);
+        target = {std::move(replacement), std::vector<ShadowLayer>(count), resolution, false};
+    }
+
+    void prepareContactTarget(VkExtent2D extent, bool enabled) {
+        auto& target = contactTargets[frameIndex];
+        if (!enabled) extent = {1, 1};
+        if (enabled && !contactPipeline) {
+            contactPipeline = std::make_unique<ScenePipeline>(context, VK_FORMAT_UNDEFINED,
+                context.depthFormat, sceneLayout, VK_NULL_HANDLE, VK_SAMPLE_COUNT_1_BIT, true);
+        }
+        if (target.extent.width == extent.width && target.extent.height == extent.height) return;
+        auto replacement = std::make_unique<RenderTarget>(context, extent, "Contact shadow camera depth",
+            context.depthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            depthRange);
+        updateSceneImage(frames[frameIndex], 5, shadowSampler, replacement->view);
+        target = {std::move(replacement), extent, false};
+    }
+
     void initialize() {
+        supportedSamples = framebufferSampleCounts(context);
         initializeSceneUniforms();
         initializeScreenPasses();
-        shadowPipeline = std::make_unique<ScenePipeline>(context, VK_FORMAT_UNDEFINED,
-            context.depthFormat, sceneLayout, VK_NULL_HANDLE);
+        VkFormatProperties shadowProperties{};
+        vkGetPhysicalDeviceFormatProperties(context.physicalDevice, VK_FORMAT_D16_UNORM, &shadowProperties);
+        constexpr auto required = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+        shadowFormat = (shadowProperties.optimalTilingFeatures & required) == required
+            ? VK_FORMAT_D16_UNORM : context.depthFormat;
         VkPhysicalDeviceProperties properties{};
         vkGetPhysicalDeviceProperties(context.physicalDevice, &properties);
+        maxShadowResolution = static_cast<int>(properties.limits.maxImageDimension2D);
         maxObjectBytes = properties.limits.maxStorageBufferRange;
         timestampPeriod = properties.limits.timestampPeriod;
         uint32_t queueCount = 0;
@@ -827,7 +1089,7 @@ struct Renderer::Impl {
     }
 
     void initializeMaterialLayout();
-    std::size_t uploadTexture(const TextureData& texture);
+    std::size_t uploadTexture(const TextureData& texture, bool cubemap = false);
     VkSampler samplerFor(const SamplerData& data);
     std::size_t createMaterial(const MaterialData& material,
                                const std::array<std::optional<std::size_t>, materialMapCount>& indices);
@@ -948,49 +1210,112 @@ struct Renderer::Impl {
             swapchain.reset();
             return false;
         }
-        decltype(frameTargets) replacementTargets;
-        const auto replacementSamples = framebufferSamples(context, hdrFormat);
-        constexpr auto colorUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        constexpr auto depthUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        for (std::size_t index = 0; index < replacementTargets.size(); ++index) {
-            const std::string label = "Frame " + std::to_string(index);
-            auto& targets = replacementTargets[index];
-            targets.color = std::make_unique<RenderTarget>(context, replacement->extent,
-                label + " linear HDR color", hdrFormat, colorUsage, colorRange);
-            targets.depth = std::make_unique<RenderTarget>(context, replacement->extent,
-                label + " resolved scene depth", context.depthFormat, depthUsage, depthRange);
-            if (replacementSamples != VK_SAMPLE_COUNT_1_BIT) {
-                targets.msaaColor = std::make_unique<RenderTarget>(context, replacement->extent,
-                    label + " multisample HDR color", hdrFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-                    colorRange, replacementSamples);
-                targets.msaaDepth = std::make_unique<RenderTarget>(context, replacement->extent,
-                    label + " multisample scene depth", context.depthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-                    depthRange, replacementSamples);
-            }
-            for (std::size_t i = 0; i < targets.bloom.size(); ++i) {
-                targets.bloom[i] = std::make_unique<RenderTarget>(context, bloomExtent(replacement->extent),
-                    label + " bloom " + std::to_string(i), hdrFormat, colorUsage, colorRange);
-            }
-        }
-        if (!pipeline || sampleCount != replacementSamples) {
-            pipeline = std::make_unique<ScenePipeline>(context, hdrFormat,
-                context.depthFormat, sceneLayout, materialLayout, replacementSamples);
-        }
         if (!swapchain || swapchain->format != replacement->format) {
             compositePipeline = std::make_unique<ScreenPipeline>(context, ScreenPass::Composite,
-                replacement->format, compositeLayout, static_cast<uint32_t>(sizeof(CompositeConstants)));
+                replacement->format, compositeLayout, static_cast<uint32_t>(sizeof(CompositeConstants)), sceneLayout);
             if (overlayContext) {
                 configureOverlay(replacement->format);
             }
         }
-        for (std::size_t index = 0; index < replacementTargets.size(); ++index) {
-            updateScreenDescriptors(index, replacementTargets[index]);
-        }
         swapchain = std::move(replacement);
-        frameTargets = std::move(replacementTargets);
-        sampleCount = replacementSamples;
+        frameTargets = {};
         swapchainDirty = false;
         return true;
+    }
+
+    const ScenePipeline& prepareFrameTargets(Multisampling quality, ScreenFeatures features) {
+        auto samples = VK_SAMPLE_COUNT_1_BIT;
+        if (quality >= Multisampling::X4 && (supportedSamples & VK_SAMPLE_COUNT_4_BIT)) {
+            samples = VK_SAMPLE_COUNT_4_BIT;
+        } else if (quality >= Multisampling::X2 && (supportedSamples & VK_SAMPLE_COUNT_2_BIT)) {
+            samples = VK_SAMPLE_COUNT_2_BIT;
+        }
+        const bool shadePerSample = quality == Multisampling::X4PerSample &&
+            samples != VK_SAMPLE_COUNT_1_BIT && context.sampleRateShading;
+        auto& opaque = opaquePipelines[2 * std::countr_zero(static_cast<uint32_t>(samples)) + shadePerSample];
+        if (!opaque) {
+            opaque = std::make_unique<ScenePipeline>(context, hdrFormat, context.depthFormat, sceneLayout,
+                materialLayout, samples, false, shadePerSample);
+        }
+        auto& targets = frameTargets[frameIndex];
+        if (targets.color && targets.samples == samples && targets.features == features) return *opaque;
+
+        constexpr auto colorUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        constexpr auto depthUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        const auto extent = swapchain->extent;
+        const auto small = quarterExtent(extent);
+        if (!targets.color) {
+            targets.color = std::make_unique<RenderTarget>(context, extent,
+                "Linear HDR color", hdrFormat, colorUsage, colorRange);
+        }
+        if (targets.samples != samples) {
+            targets.msaaColor.reset();
+            targets.msaaDepth.reset();
+            if (samples != VK_SAMPLE_COUNT_1_BIT) {
+                targets.msaaColor = std::make_unique<RenderTarget>(context, extent, "Multisample HDR color",
+                    hdrFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, colorRange, samples, 0, true);
+                targets.msaaDepth = std::make_unique<RenderTarget>(context, extent, "Multisample scene depth",
+                    context.depthFormat, depthUsage, depthRange, samples, 0, true);
+            }
+        }
+        if (features.depth || samples == VK_SAMPLE_COUNT_1_BIT) {
+            if (!targets.depth || features.depth != targets.features.depth) {
+                VkImageUsageFlags usage = depthUsage;
+                if (features.depth) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+                const bool transient = !features.depth && (supportedSamples & VK_SAMPLE_COUNT_1_BIT);
+                targets.depth = std::make_unique<RenderTarget>(context, extent, "Scene depth", context.depthFormat,
+                    usage, depthRange, VK_SAMPLE_COUNT_1_BIT, 0, transient);
+            }
+        } else {
+            targets.depth.reset();
+        }
+        if (features.bloom) {
+            if (!bloomPipeline) {
+                bloomPipeline = std::make_unique<ScreenPipeline>(context, ScreenPass::Bloom, hdrFormat,
+                    bloomLayout, static_cast<uint32_t>(sizeof(BloomConstants)));
+            }
+            for (auto& target : targets.bloom) {
+                if (!target) target = std::make_unique<RenderTarget>(context, small, "HDR bloom",
+                    hdrFormat, colorUsage, colorRange);
+            }
+        } else {
+            targets.bloom = {};
+        }
+        if (features.volume) {
+            if (!volumePipeline) {
+                volumePipeline = std::make_unique<ScreenPipeline>(context, ScreenPass::Volume, hdrFormat,
+                    compositeLayout, static_cast<uint32_t>(sizeof(CompositeConstants)), sceneLayout);
+            }
+            if (!targets.volume) targets.volume = std::make_unique<RenderTarget>(context, small,
+                "Volumetric fog", hdrFormat, colorUsage, colorRange);
+        } else {
+            targets.volume.reset();
+        }
+        if (features.exposure && !exposurePipeline) {
+            exposurePipeline = std::make_unique<ScreenPipeline>(context, ScreenPass::Exposure, hdrFormat,
+                bloomLayout, static_cast<uint32_t>(sizeof(ExposureConstants)));
+            for (auto& target : exposureTargets) {
+                target = std::make_unique<RenderTarget>(context, VkExtent2D{1, 1}, "Temporal exposure",
+                    hdrFormat, colorUsage, colorRange);
+            }
+        }
+        targets.samples = samples;
+        targets.features = features;
+        updateScreenDescriptors(frameIndex, targets);
+        return *opaque;
+    }
+
+    VkDeviceSize renderTargetBytes() const {
+        const auto bytes = [](const auto& target) { return target ? target->bytes : VkDeviceSize{}; };
+        VkDeviceSize total = 0;
+        for (std::size_t slot = 0; slot < framesInFlight; ++slot) {
+            const auto& targets = frameTargets[slot];
+            total += bytes(targets.color) + bytes(targets.depth) + bytes(targets.msaaColor) + bytes(targets.msaaDepth) +
+                     bytes(targets.bloom[0]) + bytes(targets.bloom[1]) + bytes(targets.volume) +
+                     bytes(exposureTargets[slot]) + bytes(directionalShadows[slot].image) +
+                     bytes(localShadows[slot].image) + bytes(contactTargets[slot].depth);
+        }
+        return total;
     }
 
     void prepareObjects(Frame& frame, std::span<const MeshDraw> draws, const SceneUniforms& uniforms,
@@ -1014,6 +1339,9 @@ struct Renderer::Impl {
         };
         std::ranges::sort(visible, {}, key);
         std::optional<std::size_t> lastMaterial;
+        const auto view = static_cast<RenderView>(uniforms.renderOptions[1]);
+        const bool usesDirectLights = view == RenderView::Shaded || view == RenderView::Direct ||
+            view == RenderView::Shadows || view == RenderView::LightHeatmap;
         for (const auto* draw : visible) {
             const auto material = draw->material.value_or(0);
             const auto mesh = draw->mesh.index_;
@@ -1026,33 +1354,55 @@ struct Renderer::Impl {
             }
             ++batches.back().instances;
             auto constants = makeDrawConstants(*draw);
-            if (draw->shading != Shading::Unlit && uniforms.renderOptions[1] == 0) {
+            if (draw->shading != Shading::Unlit && usesDirectLights) {
                 constants.lightMask = directLightMask(meshes[mesh]->bounds, draw->model, uniforms);
             }
             objects.push_back(constants);
         }
         stats.draws = batches.size();
-        shadowBatches.clear();
-        if (uniforms.renderOptions[0] >= 0) {
+        if (uniforms.contactParameters[0] > 0.0f) stats.shadowDraws += batches.size();
+        const int sunCount = uniforms.renderOptions[0];
+        const int localCount = static_cast<int>(uniforms.sunParameters[3]);
+        dirtyShadowLayers = 0;
+        for (int slot = 0; slot < shadowSlots; ++slot) {
+            const bool directional = slot < maxCascades;
+            if (directional ? slot >= sunCount : slot >= maxCascades + localCount) continue;
+            const auto layer = directional ? slot : slot - maxCascades;
+            const auto& target = directional ? directionalShadows[frameIndex] : localShadows[frameIndex];
+            const auto& cached = target.layers[layer];
+            auto& pending = pendingShadowLayers[slot];
+            pending.matrix = uniforms.shadowMatrices[slot];
+            pending.casters.clear();
+            pending.valid = true;
             // Inspect all submitted parts. Offscreen geometry can still occlude the light.
-            visible.clear();
             for (const auto& draw : draws) {
-                if (intersectsFrustum(uniforms.shadowViewProjection * draw.model,
+                if (directional && !draw.castsDirectionalShadow) continue;
+                if (intersectsFrustum(pending.matrix * draw.model,
                                       meshes[draw.mesh.index_]->bounds)) {
-                    visible.push_back(&draw);
+                    pending.casters.push_back({draw.mesh.index_, draw.model});
                 }
             }
-            std::ranges::sort(visible, {}, [](const MeshDraw* draw) { return draw->mesh.index_; });
-            for (const auto* draw : visible) {
-                const auto mesh = draw->mesh.index_;
-                if (shadowBatches.empty() || shadowBatches.back().mesh != mesh) {
-                    shadowBatches.push_back({mesh, 0, static_cast<uint32_t>(objects.size()), 0});
+            if (cached.valid && sameMatrix(cached.matrix, pending.matrix) &&
+                std::ranges::equal(cached.casters, pending.casters, [](const auto& a, const auto& b) {
+                    return a.mesh == b.mesh && sameMatrix(a.model, b.model);
+                })) continue;
+
+            dirtyShadowLayers |= 1u << slot;
+            auto& shadowDraws = shadowBatches[slot];
+            shadowDraws.clear();
+            visibleShadowCasters.clear();
+            for (const auto& caster : pending.casters) visibleShadowCasters.push_back(&caster);
+            std::ranges::sort(visibleShadowCasters, {}, [](const ShadowCaster* caster) { return caster->mesh; });
+            for (const auto* caster : visibleShadowCasters) {
+                const auto mesh = caster->mesh;
+                if (shadowDraws.empty() || shadowDraws.back().mesh != mesh) {
+                    shadowDraws.push_back({mesh, 0, static_cast<uint32_t>(objects.size()), 0});
                 }
-                ++shadowBatches.back().instances;
-                objects.push_back(DrawConstants{.model = draw->model, .normalColumns = {}});
+                ++shadowDraws.back().instances;
+                objects.push_back(DrawConstants{.model = caster->model, .normalColumns = {}});
             }
+            stats.shadowDraws += shadowDraws.size();
         }
-        stats.shadowDraws = shadowBatches.size();
         const auto required = std::max<std::size_t>(objects.size(), 1) * sizeof(DrawConstants);
         if (required > maxObjectBytes) throw std::runtime_error("Visible objects exceed device storage buffer limit");
         if (required > frame.objectCapacity) {
@@ -1090,75 +1440,111 @@ struct Renderer::Impl {
         }
     }
 
-    void recordShadow(const Frame& frame, bool enabled) const {
-        if (!enabled && frame.shadowInitialized) return;
+    void recordShadow(const Frame& frame, const ShadowTarget& target, uint32_t count, int offset) const {
+        const auto dirty = (dirtyShadowLayers >> offset) & ((1u << count) - 1u);
+        if (dirty == 0 && target.initialized) return;
         const auto& vk = context.vk;
         const auto commands = frame.commands;
-        const auto& target = *shadowTargets[frameIndex];
-        auto barrier = info<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
-        barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.image = target.image;
-        barrier.subresourceRange = depthRange;
-        auto dependency = info<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
-        dependency.imageMemoryBarrierCount = 1;
-        dependency.pImageMemoryBarriers = &barrier;
-        if (enabled) {
-            context.beginLabel(commands, "Spotlight shadows");
-            barrier.newLayout = depthLayout;
-            barrier.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-                                   VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-            barrier.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-            vk.vkCmdPipelineBarrier2(commands, &dependency);
-
+        if (dirty != 0) {
+            context.beginLabel(commands, offset == 0 ? "Directional shadows" : "Local shadows");
+            const auto& shadow = offset != 0 && localShadowPipeline ? *localShadowPipeline : *shadowPipeline;
+            vk.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, shadow.handle);
+            vk.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                shadow.layout(), 0, 1, &frame.sceneSet, 0, nullptr);
             auto depth = info<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
-            depth.imageView = target.view;
             depth.imageLayout = depthLayout;
             depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
             depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
             depth.clearValue.depthStencil = {1.0f, 0};
             auto rendering = info<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
-            rendering.renderArea = {{0, 0}, shadowExtent};
+            rendering.renderArea = {{0, 0}, {target.resolution, target.resolution}};
             rendering.layerCount = 1;
             rendering.pDepthAttachment = &depth;
-            vk.vkCmdBeginRendering(commands, &rendering);
-            vk.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline->handle);
-            const VkViewport viewport{0, 0, static_cast<float>(shadowExtent.width),
-                                      static_cast<float>(shadowExtent.height), 0, 1};
-            vk.vkCmdSetViewport(commands, 0, 1, &viewport);
-            vk.vkCmdSetScissor(commands, 0, 1, &rendering.renderArea);
-            vk.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                shadowPipeline->layout(), 0, 1, &frame.sceneSet, 0, nullptr);
-            for (const auto& batch : shadowBatches) drawBatch(commands, batch);
-            vk.vkCmdEndRendering(commands);
-            barrier.srcStageMask = barrier.dstStageMask;
-            barrier.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-            barrier.oldLayout = depthLayout;
+            setViewport(context, commands, rendering.renderArea);
+            for (uint32_t mask = dirty; mask != 0; mask &= mask - 1) {
+                const auto layer = static_cast<uint32_t>(std::countr_zero(mask));
+                auto range = depthRange;
+                range.baseArrayLayer = layer;
+                const auto writable = attachmentBarrier(target.image->image, range, false);
+                imageBarriers(context, commands, std::span(&writable, 1));
+                depth.imageView = target.image->layerViews[layer];
+                vk.vkCmdBeginRendering(commands, &rendering);
+                const int slot = offset + static_cast<int>(layer);
+                vk.vkCmdPushConstants(commands, shadow.layout(), VK_SHADER_STAGE_VERTEX_BIT,
+                                      0, sizeof(slot), &slot);
+                for (const auto& batch : shadowBatches[slot]) drawBatch(commands, batch);
+                vk.vkCmdEndRendering(commands);
+                const auto readable = attachmentBarrier(target.image->image, range, true);
+                imageBarriers(context, commands, std::span(&readable, 1));
+            }
+            context.endLabel(commands);
         }
-        barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        barrier.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-        barrier.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
-        vk.vkCmdPipelineBarrier2(commands, &dependency);
-        if (enabled) context.endLabel(commands);
+        // Newly allocated arrays transition their unused layers as well. The descriptor
+        // covers the whole array even when the shader samples only a subset of it.
+        if (!target.initialized && count < target.layers.size()) {
+            auto range = depthRange;
+            range.baseArrayLayer = count;
+            range.layerCount = static_cast<uint32_t>(target.layers.size()) - count;
+            transitionUnusedTarget(commands, *target.image, range);
+        }
     }
 
-    void recordOpaque(const Frame& frame, const FrameTargets& targets, const Atmosphere& atmosphere) const {
+    void recordContactDepth(const Frame& frame, bool enabled) const {
+        const auto& target = contactTargets[frameIndex];
+        if (!enabled) {
+            if (!target.initialized) transitionUnusedTarget(frame.commands, *target.depth, depthRange);
+            return;
+        }
+        const auto& vk = context.vk;
+        const auto commands = frame.commands;
+        context.beginLabel(commands, "Contact shadow camera depth");
+        const auto writable = attachmentBarrier(target.depth->image, depthRange, false);
+        imageBarriers(context, commands, std::span(&writable, 1));
+        auto depth = info<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+        depth.imageView = target.depth->view;
+        depth.imageLayout = depthLayout;
+        depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        depth.clearValue.depthStencil = {1.0f, 0};
+        auto rendering = info<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
+        rendering.renderArea = {{0, 0}, target.extent};
+        rendering.layerCount = 1;
+        rendering.pDepthAttachment = &depth;
+        vk.vkCmdBeginRendering(commands, &rendering);
+        const auto layout = contactPipeline->layout();
+        vk.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, contactPipeline->handle);
+        vk.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                                  0, 1, &frame.sceneSet, 0, nullptr);
+        setViewport(context, commands, rendering.renderArea);
+        constexpr int32_t cameraLayer = -1;
+        vk.vkCmdPushConstants(commands, layout, VK_SHADER_STAGE_VERTEX_BIT,
+                              0, sizeof(cameraLayer), &cameraLayer);
+        for (const auto& batch : batches) drawBatch(commands, batch);
+        vk.vkCmdEndRendering(commands);
+        const auto readable = attachmentBarrier(target.depth->image, depthRange, true);
+        imageBarriers(context, commands, std::span(&readable, 1));
+        context.endLabel(commands);
+    }
+
+    void recordOpaque(const Frame& frame, const FrameTargets& targets, const ScenePipeline& pipeline,
+                      const Atmosphere& atmosphere) const {
         const auto& vk = context.vk;
         const auto commands = frame.commands;
         const bool multisampled = targets.msaaColor != nullptr;
+        const bool resolveDepth = multisampled && targets.features.depth;
+        const auto& renderDepth = multisampled ? *targets.msaaDepth : *targets.depth;
         context.beginLabel(commands, "Opaque HDR pass");
 
         // Each frame slot owns these attachments. Its fence has completed before reuse.
         std::array barriers{
             attachmentBarrier(targets.color->image, colorRange, false),
-            attachmentBarrier(targets.depth->image, depthRange, false, multisampled),
+            attachmentBarrier(renderDepth.image, depthRange, false),
             VkImageMemoryBarrier2{}, VkImageMemoryBarrier2{}};
         if (multisampled) {
             barriers[2] = attachmentBarrier(targets.msaaColor->image, colorRange, false);
-            barriers[3] = attachmentBarrier(targets.msaaDepth->image, depthRange, false);
         }
-        imageBarriers(context, commands, std::span(barriers).first(multisampled ? 4 : 2));
+        if (resolveDepth) barriers[3] = attachmentBarrier(targets.depth->image, depthRange, false, true);
+        imageBarriers(context, commands, std::span(barriers).first(2 + multisampled + resolveDepth));
 
         auto color = info<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
         color.imageView = multisampled ? targets.msaaColor->view : targets.color->view;
@@ -1168,15 +1554,18 @@ struct Renderer::Impl {
         color.clearValue.color = {{atmosphere.color[0], atmosphere.color[1], atmosphere.color[2], 0.0f}};
 
         auto depth = info<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
-        depth.imageView = multisampled ? targets.msaaDepth->view : targets.depth->view;
+        depth.imageView = renderDepth.view;
         depth.imageLayout = depthLayout;
         depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-        depth.storeOp = multisampled ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
+        depth.storeOp = !multisampled && targets.features.depth ? VK_ATTACHMENT_STORE_OP_STORE :
+                                                                 VK_ATTACHMENT_STORE_OP_DONT_CARE;
         depth.clearValue.depthStencil = {1.0f, 0};
         if (multisampled) {
             color.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
             color.resolveImageView = targets.color->view;
             color.resolveImageLayout = colorLayout;
+        }
+        if (resolveDepth) {
             depth.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
             depth.resolveImageView = targets.depth->view;
             depth.resolveImageLayout = depthLayout;
@@ -1189,15 +1578,15 @@ struct Renderer::Impl {
         rendering.pColorAttachments = &color;
         rendering.pDepthAttachment = &depth;
         vk.vkCmdBeginRendering(commands, &rendering);
-        vk.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->handle);
+        vk.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.handle);
         setViewport(context, commands, rendering.renderArea);
-        vk.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->layout(),
+        vk.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout(),
                                    0, 1, &frame.sceneSet, 0, nullptr);
         VkDescriptorSet boundMaterial{};
         for (const auto& batch : batches) {
             const auto set = materials[batch.material]->set;
             if (set != boundMaterial) {
-                vk.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->layout(),
+                vk.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout(),
                                            1, 1, &set, 0, nullptr);
                 boundMaterial = set;
             }
@@ -1205,10 +1594,9 @@ struct Renderer::Impl {
         }
         vk.vkCmdEndRendering(commands);
 
-        const VkImageMemoryBarrier2 ready[]{
-            attachmentBarrier(targets.color->image, colorRange, true),
-            attachmentBarrier(targets.depth->image, depthRange, true, multisampled)};
-        imageBarriers(context, commands, ready);
+        std::array ready{attachmentBarrier(targets.color->image, colorRange, true), VkImageMemoryBarrier2{}};
+        if (targets.features.depth) ready[1] = attachmentBarrier(targets.depth->image, depthRange, true, resolveDepth);
+        imageBarriers(context, commands, std::span(ready).first(1 + targets.features.depth));
         context.endLabel(commands);
     }
 
@@ -1232,22 +1620,67 @@ struct Renderer::Impl {
                                    0, 1, &set, 0, nullptr);
     }
 
+    void transitionUnusedTarget(VkCommandBuffer commands, const RenderTarget& target,
+                                VkImageSubresourceRange range) const {
+        auto unused = attachmentBarrier(target.image, range, true);
+        unused.srcStageMask = unused.srcAccessMask = 0;
+        unused.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        imageBarriers(context, commands, std::span(&unused, 1));
+    }
+
+    void recordExposure(VkCommandBuffer commands, const ScreenDescriptors& sets,
+                        const ExposureConstants& meter) const {
+        const auto& vk = context.vk;
+        const auto& target = *exposureTargets[frameIndex];
+        context.beginLabel(commands, "Automatic exposure");
+        auto writable = attachmentBarrier(target.image, colorRange, false);
+        if (exposureImagesReady) {
+            // The preceding frame can still be reading this slot as its exposure history.
+            writable.srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            writable.srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            writable.oldLayout = sampledLayout;
+        } else {
+            const auto previous = (frameIndex + framesInFlight - 1) % framesInFlight;
+            transitionUnusedTarget(commands, *exposureTargets[previous], colorRange);
+        }
+        imageBarriers(context, commands, std::span(&writable, 1));
+        beginFullscreen(commands, target.view, {1, 1}, *exposurePipeline, sets.meter);
+        vk.vkCmdPushConstants(commands, exposurePipeline->layout(), VK_SHADER_STAGE_FRAGMENT_BIT,
+                              0, sizeof(meter), &meter);
+        vk.vkCmdDraw(commands, 3, 1, 0, 0);
+        vk.vkCmdEndRendering(commands);
+        const auto ready = attachmentBarrier(target.image, colorRange, true);
+        imageBarriers(context, commands, std::span(&ready, 1));
+        context.endLabel(commands);
+    }
+
+    void recordVolume(const Frame& frame, const FrameTargets& targets, const ScreenDescriptors& sets,
+                      const CompositeConstants& settings) const {
+        const auto commands = frame.commands;
+        const auto& target = *targets.volume;
+        const auto& vk = context.vk;
+        context.beginLabel(commands, "Volumetric fog");
+        const auto writable = attachmentBarrier(target.image, colorRange, false);
+        imageBarriers(context, commands, std::span(&writable, 1));
+        beginFullscreen(commands, target.view, quarterExtent(swapchain->extent), *volumePipeline, sets.composite);
+        vk.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, volumePipeline->layout(),
+                                   1, 1, &frame.sceneSet, 0, nullptr);
+        vk.vkCmdPushConstants(commands, volumePipeline->layout(), VK_SHADER_STAGE_FRAGMENT_BIT,
+                              0, sizeof(settings), &settings);
+        vk.vkCmdDraw(commands, 3, 1, 0, 0);
+        vk.vkCmdEndRendering(commands);
+        const auto ready = attachmentBarrier(target.image, colorRange, true);
+        imageBarriers(context, commands, std::span(&ready, 1));
+        context.endLabel(commands);
+    }
+
     void recordBloom(VkCommandBuffer commands, const FrameTargets& targets,
                      const ScreenDescriptors& sets, const CompositeConstants& settings) const {
-        if (settings.effects[2] <= 0.0f || settings.options[2] != 0) {
-            // Keep the composite descriptor valid even when its shader skips bloom.
-            auto unused = attachmentBarrier(targets.bloom[0]->image, colorRange, true);
-            unused.srcStageMask = unused.srcAccessMask = 0;
-            unused.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            imageBarriers(context, commands, std::span(&unused, 1));
-            return;
-        }
-
         const auto& vk = context.vk;
-        const auto extent = bloomExtent(swapchain->extent);
+        const auto extent = quarterExtent(swapchain->extent);
         context.beginLabel(commands, "HDR bloom");
         const BloomConstants passes[]{
-            {{0, 0}, settings.effects[0], 1}, {{1, 0}, 1, 0}, {{0, 1}, 1, 0}};
+            {{0, 0}, settings.effects[0], 1, settings.modes[2]}, {{1, 0}, 1, 0, 0}, {{0, 1}, 1, 0, 0}};
         for (std::size_t i = 0; i < std::size(passes); ++i) {
             const auto& destination = *targets.bloom[i % 2];
             auto writable = attachmentBarrier(destination.image, colorRange, false);
@@ -1268,8 +1701,11 @@ struct Renderer::Impl {
         context.endLabel(commands);
     }
 
-    void record(const Frame& frame, const SwapchainImage& image, const Atmosphere& atmosphere,
-                const CompositeConstants& settings, bool shadows, ImDrawData* overlay) const {
+    void record(const Frame& frame, const SwapchainImage& image, const ScenePipeline& opaque,
+                const Atmosphere& atmosphere,
+                const CompositeConstants& settings, const ExposureConstants& meter,
+                uint32_t sunCount, uint32_t localCount, bool contactEnabled,
+                ImDrawData* overlay) const {
         const auto& vk = context.vk;
         const auto commands = frame.commands;
         beginCommands(context, commands);
@@ -1278,14 +1714,18 @@ struct Renderer::Impl {
             vk.vkCmdResetQueryPool(commands, timestampPool, query, queriesPerFrame);
             vk.vkCmdWriteTimestamp2(commands, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, timestampPool, query);
         }
-        recordShadow(frame, shadows);
+        recordShadow(frame, directionalShadows[frameIndex], sunCount, 0);
+        recordShadow(frame, localShadows[frameIndex], localCount, maxCascades);
+        recordContactDepth(frame, contactEnabled);
         if (timestampPool) {
             vk.vkCmdWriteTimestamp2(commands, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampPool, query + 1);
         }
         const auto& targets = frameTargets[frameIndex];
         const auto& sets = screenDescriptors[frameIndex];
-        recordOpaque(frame, targets, atmosphere);
-        recordBloom(commands, targets, sets, settings);
+        recordOpaque(frame, targets, opaque, atmosphere);
+        if (targets.features.exposure) recordExposure(commands, sets, meter);
+        if (targets.features.bloom) recordBloom(commands, targets, sets, settings);
+        if (targets.features.volume) recordVolume(frame, targets, sets, settings);
 
         context.beginLabel(commands, "Scene composite and overlay");
         auto present = attachmentBarrier(image.image, colorRange, false);
@@ -1293,6 +1733,8 @@ struct Renderer::Impl {
         present.srcStageMask = colorStage;
         imageBarriers(context, commands, std::span(&present, 1));
         beginFullscreen(commands, image.view, swapchain->extent, *compositePipeline, sets.composite);
+        vk.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, compositePipeline->layout(),
+                                   1, 1, &frame.sceneSet, 0, nullptr);
         vk.vkCmdPushConstants(commands, compositePipeline->layout(), VK_SHADER_STAGE_FRAGMENT_BIT,
                               0, sizeof(CompositeConstants), &settings);
         vk.vkCmdDraw(commands, 3, 1, 0, 0);
@@ -1347,14 +1789,58 @@ struct Renderer::Impl {
         const bool encodeSrgb = swapchain->format == VK_FORMAT_B8G8R8A8_UNORM ||
                                 swapchain->format == VK_FORMAT_R8G8B8A8_UNORM;
         const auto projection = Mat4::perspective(camera.verticalFov, aspect, camera.nearPlane, camera.farPlane);
-        const auto uniforms = makeSceneUniforms(camera, projection, light, localLights, atmosphere);
+        const auto& shadowSettings = atmosphere.graphics.shadows;
+        const int resolution = std::clamp(shadowSettings.resolution, 256, maxShadowResolution);
+        auto uniforms = makeSceneUniforms(camera, projection, light, localLights, atmosphere,
+                                          resolution, context.depthFormat);
+        const auto sunCount = static_cast<uint32_t>(uniforms.renderOptions[0]);
+        const auto localCount = static_cast<uint32_t>(uniforms.sunParameters[3]);
+        const bool shadowsEnabled = shadowSettings.filter != ShadowFilter::Off;
+        const bool contactEnabled = uniforms.contactParameters[0] > 0.0f &&
+            (uniforms.directionalColor[3] > 0.0f || uniforms.localLightCount > 0) &&
+            std::ranges::any_of(draws, [](const auto& draw) { return draw.shading != Shading::Unlit; });
+        if (!contactEnabled) uniforms.contactParameters[0] = 0.0f;
+        prepareShadowTarget(directionalShadows[frameIndex], sunCount, resolution, 2, shadowsEnabled);
+        prepareShadowTarget(localShadows[frameIndex], localCount, std::min(resolution, 2048), 3,
+                            shadowsEnabled && shadowSettings.localLimit > 0);
+        prepareContactTarget(extent, contactEnabled);
         const auto& post = atmosphere.post;
+        const auto& graphics = atmosphere.graphics;
+        const auto& ambient = graphics.ambient;
+        const auto& exposure = graphics.exposure;
+        const bool shaded = atmosphere.view == RenderView::Shaded;
+        const bool autoExposure = shaded && exposure.automatic;
+        const bool volumeView = atmosphere.view == RenderView::Volumetrics;
+        const bool configuredVolume = (shaded || volumeView) && uniforms.fogColor[3] > 0.0f;
+        const bool sunScatters = uniforms.sunParameters[1] > 0.0f && uniforms.directionalColor[3] > 0.0f;
+        const bool volume = configuredVolume && (sunScatters || uniforms.scatteringMask != 0);
+        const bool useFog = (shaded && uniforms.eyeAndFogDensity[3] > 0.0f) || (volumeView && configuredVolume);
+        const bool useAO = ambient.occlusion != OcclusionMethod::Off && ambient.quality != RenderQuality::Off &&
+            post.ambientOcclusion > 0.0f &&
+            (shaded || atmosphere.view == RenderView::AmbientOcclusion || atmosphere.view == RenderView::Indirect);
+        const auto& opaque = prepareFrameTargets(graphics.multisampling,
+            {.depth = useFog || useAO, .bloom = shaded && post.bloom > 0.0f, .volume = volume, .exposure = autoExposure});
+        const float volumeSteps[]{0, 8, 12, 20, 32};
+        const auto quality = std::clamp(static_cast<int>(graphics.fog.quality), 0, 4);
+        const float manualEV = exposure.automatic ? 0.0f : exposure.manualEV100;
         CompositeConstants settings{
             {1.0f / projection.columns[0][0], 1.0f / projection.columns[1][1],
              projection.columns[2][2], projection.columns[3][2]},
-            {std::exp2(post.exposureEV), std::clamp(post.ambientOcclusion, 0.0f, 1.0f),
+            {std::exp2(std::clamp(post.exposureEV + exposure.compensation - manualEV, -16.0f, 16.0f)), std::clamp(post.ambientOcclusion, 0.0f, 1.0f),
              std::max(0.0f, post.bloom), post.saturation}, {}, {},
-            {post.filmic, encodeSrgb, static_cast<int32_t>(atmosphere.view), 0}};
+            {post.filmic, encodeSrgb, static_cast<int32_t>(atmosphere.view), useFog},
+            {std::clamp(ambient.radius, 0.05f, 5.0f), std::clamp(ambient.directInfluence, 0.0f, 1.0f),
+             0.0f, volume ? volumeSteps[quality] : 0.0f},
+            {static_cast<int32_t>(ambient.occlusion), static_cast<int32_t>(ambient.quality), autoExposure,
+             static_cast<int32_t>(exposure.toneMapping)}};
+        ExposureConstants meter{};
+        if (autoExposure) {
+            const bool hasHistory = lastExposureTime != Clock::time_point{};
+            const auto elapsed = hasHistory ?
+                std::min(std::chrono::duration<float>(prepStart - lastExposureTime).count(), 0.1f) : 0.0f;
+            meter = {std::min(exposure.minimumEV, exposure.maximumEV), std::max(exposure.minimumEV, exposure.maximumEV),
+                1.0f - std::exp(-std::max(0.01f, exposure.speed) * elapsed), static_cast<float>(hasHistory)};
+        }
         std::ranges::copy(post.shadowTint, settings.shadowTint);
         std::ranges::copy(post.highlightTint, settings.highlightTint);
         settings.shadowTint[3] = std::clamp(post.shadowContrast, 0.0f, 1.0f);
@@ -1363,6 +1849,7 @@ struct Renderer::Impl {
                                         0, sizeof(uniforms)), "Update frame scene uniforms");
         prepareObjects(frame, draws, uniforms, stats);
         stats.textureBytes = textureBytes;
+        stats.renderTargetBytes = renderTargetBytes();
         stats.cpuMs += elapsedMs(prepStart);
 
         uint32_t imageIndex = 0;
@@ -1381,8 +1868,7 @@ struct Renderer::Impl {
 
         const auto submitStart = Clock::now();
         const auto& image = swapchain->images.at(imageIndex);
-        const bool shadows = uniforms.renderOptions[0] >= 0;
-        record(frame, image, atmosphere, settings, shadows, overlay);
+        record(frame, image, opaque, atmosphere, settings, meter, sunCount, localCount, contactEnabled, overlay);
         auto wait = info<VkSemaphoreSubmitInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO);
         wait.semaphore = frame.imageAvailable;
         wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -1402,9 +1888,19 @@ struct Renderer::Impl {
         check(vk.vkResetFences(context.device, 1, &frame.complete), "Reset frame fence");
         check(vk.vkQueueSubmit2(context.graphicsQueue, 1, &submission, frame.complete), "Submit frame");
         lastSubmittedSlot = frameIndex;
+        exposureImagesReady |= autoExposure;
+        lastExposureTime = autoExposure ? prepStart : Clock::time_point{};
         frame.hasTimestamps = timestampPool != VK_NULL_HANDLE;
-        frame.hadShadowPass = shadows;
-        frame.shadowInitialized = true;
+        frame.hadShadowPass = dirtyShadowLayers != 0 || contactEnabled;
+        for (uint32_t mask = dirtyShadowLayers; mask != 0; mask &= mask - 1) {
+            const int slot = std::countr_zero(mask);
+            auto& cached = slot < maxCascades ? directionalShadows[frameIndex].layers[slot] :
+                                               localShadows[frameIndex].layers[slot - maxCascades];
+            std::swap(cached, pendingShadowLayers[slot]);
+        }
+        directionalShadows[frameIndex].initialized = true;
+        localShadows[frameIndex].initialized = true;
+        contactTargets[frameIndex].initialized = true;
         stats.cpuMs += elapsedMs(submitStart);
 
         auto present = info<VkPresentInfoKHR>(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
@@ -1428,11 +1924,18 @@ struct Renderer::Impl {
     Context context;
     ImGuiContext* overlayContext{};
     std::unique_ptr<Swapchain> swapchain;
-    VkSampleCountFlagBits sampleCount = VK_SAMPLE_COUNT_1_BIT;
+    VkSampleCountFlags supportedSamples{};
     std::array<FrameTargets, framesInFlight> frameTargets;
-    std::array<std::unique_ptr<RenderTarget>, framesInFlight> shadowTargets;
-    std::unique_ptr<ScenePipeline> pipeline, shadowPipeline;
-    std::unique_ptr<ScreenPipeline> bloomPipeline, compositePipeline;
+    std::array<ShadowTarget, framesInFlight> directionalShadows, localShadows;
+    std::array<ContactTarget, framesInFlight> contactTargets;
+    VkFormat shadowFormat{};
+    int maxShadowResolution{};
+    std::array<std::unique_ptr<ScenePipeline>, 6> opaquePipelines;
+    std::unique_ptr<ScenePipeline> shadowPipeline, localShadowPipeline, contactPipeline;
+    std::unique_ptr<ScreenPipeline> bloomPipeline, compositePipeline, volumePipeline, exposurePipeline;
+    std::array<std::unique_ptr<RenderTarget>, framesInFlight> exposureTargets;
+    bool exposureImagesReady{};
+    Clock::time_point lastExposureTime{};
     std::array<ScreenDescriptors, framesInFlight> screenDescriptors;
     VkDescriptorSetLayout bloomLayout{}, compositeLayout{};
     VkDescriptorPool screenPool{};
@@ -1459,7 +1962,10 @@ struct Renderer::Impl {
     std::vector<std::size_t> visibleIds;
     std::vector<DrawConstants> objects;
     std::vector<Batch> batches;
-    std::vector<Batch> shadowBatches;
+    std::vector<const ShadowCaster*> visibleShadowCasters;
+    std::array<ShadowLayer, shadowSlots> pendingShadowLayers;
+    uint32_t dirtyShadowLayers{};
+    std::array<std::vector<Batch>, shadowSlots> shadowBatches;
     VkCommandPool commandPool{};
     VkCommandBuffer uploadCommands{};
     VkFence uploadComplete{};
@@ -1502,9 +2008,11 @@ VkSampler Renderer::Impl::samplerFor(const SamplerData& data) {
     return handle;
 }
 
-std::size_t Renderer::Impl::uploadTexture(const TextureData& texture) {
+std::size_t Renderer::Impl::uploadTexture(const TextureData& texture, bool cubemap) {
     const auto start = Clock::now();
     const auto& vk = context.vk;
+    const uint32_t layers = cubemap ? 6 : 1;
+    const VkImageCreateFlags flags = cubemap ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
     const bool srgb = texture.colorSpace == ColorSpace::Srgb;
     const auto bcFormat = srgb ? VK_FORMAT_BC1_RGB_SRGB_BLOCK : VK_FORMAT_BC1_RGB_UNORM_BLOCK;
     const auto rgbaFormat = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
@@ -1518,9 +2026,9 @@ std::size_t Renderer::Impl::uploadTexture(const TextureData& texture) {
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
         return (properties.optimalTilingFeatures & required) == required &&
             vkGetPhysicalDeviceImageFormatProperties(context.physicalDevice, format, VK_IMAGE_TYPE_2D,
-                VK_IMAGE_TILING_OPTIMAL, usage, 0, &limits) == VK_SUCCESS &&
+                VK_IMAGE_TILING_OPTIMAL, usage, flags, &limits) == VK_SUCCESS &&
             texture.width <= limits.maxExtent.width && texture.height <= limits.maxExtent.height &&
-            levels <= limits.maxMipLevels;
+            levels <= limits.maxMipLevels && layers <= limits.maxArrayLayers;
     };
     const bool bc = context.textureCompressionBC && !texture.mips.empty() &&
                     !texture.mips.front().bc1.empty() && supports(bcFormat);
@@ -1535,7 +2043,8 @@ std::size_t Renderer::Impl::uploadTexture(const TextureData& texture) {
     create.format = format;
     create.extent = {texture.width, texture.height, 1};
     create.mipLevels = levels;
-    create.arrayLayers = 1;
+    create.arrayLayers = layers;
+    create.flags = flags;
     create.samples = VK_SAMPLE_COUNT_1_BIT;
     create.usage = usage;
     VmaAllocationCreateInfo allocation{};
@@ -1548,10 +2057,10 @@ std::size_t Renderer::Impl::uploadTexture(const TextureData& texture) {
         throw std::runtime_error("Resident GPU texture allocations exceed 512 MiB");
     }
 
-    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, layers};
     auto view = info<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
     view.image = gpu->image;
-    view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view.viewType = cubemap ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D;
     view.format = format;
     view.subresourceRange = range;
     check(vk.vkCreateImageView(context.device, &view, nullptr, &gpu->view), "Create texture image view");
@@ -1569,7 +2078,7 @@ std::size_t Renderer::Impl::uploadTexture(const TextureData& texture) {
         const auto width = std::max(1u, texture.width >> level);
         const auto height = std::max(1u, texture.height >> level);
         pixels.emplace_back(data);
-        copies.push_back({bytes, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1},
+        copies.push_back({bytes, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, layers},
                           {0, 0, 0}, {width, height, 1}});
         bytes += data.size();
     }
@@ -1610,12 +2119,47 @@ std::size_t Renderer::Impl::uploadTexture(const TextureData& texture) {
     textureBytes += allocated.size;
     uploads.bytes += static_cast<std::size_t>(bytes);
     uploads.transferMs += elapsedMs(start);
-    if (index != 0) {
+    if (index != 0 && !cubemap) {
         std::fprintf(stderr, "%s: %ux%u, %u mip(s), %s %s, %llu allocation bytes\n",
                      label.c_str(), texture.width, texture.height, levels, bc ? "BC1" : "RGBA8",
                      srgb ? "sRGB" : "linear", static_cast<unsigned long long>(allocated.size));
     }
     return index;
+}
+
+// A compact, progressively blurred studio sky for scenes without an authored environment.
+TextureData studioEnvironment() {
+    TextureData cube;
+    cube.width = cube.height = 32;
+    cube.sampler.u = cube.sampler.v = TextureWrap::Clamp;
+    for (uint32_t size = cube.width; size > 0; size /= 2) {
+        const float rough = static_cast<float>(cube.mips.size()) / 5.0f;
+        auto& data = cube.mips.emplace_back().rgba8;
+        data.reserve(6 * size * size * 4);
+        for (int face = 0; face < 6; ++face) {
+            for (uint32_t y = 0; y < size; ++y) {
+                for (uint32_t x = 0; x < size; ++x) {
+                    const float u = (2.0f * (static_cast<float>(x) + 0.5f) / static_cast<float>(size)) - 1.0f;
+                    const float v = (2.0f * (static_cast<float>(y) + 0.5f) / static_cast<float>(size)) - 1.0f;
+                    const float normals[6][3]{{1,-v,-u}, {-1,-v,u}, {u,1,v},
+                                              {u,-1,-v}, {u,-v,1}, {-u,-v,-1}};
+                    const auto& n = normals[face];
+                    const float inverseLength = 1.0f / std::hypot(n[0], n[1], n[2]);
+                    const float elevation = n[1] * inverseLength;
+                    const float sky = std::lerp(0.5f + 0.5f * elevation, 0.5f, 0.75f * rough);
+                    const float facing = std::max(0.0f, (0.48f * n[0] + 0.80f * n[1] - 0.36f * n[2]) * inverseLength);
+                    const float highlight = (0.35f - 0.33f * rough) *
+                        std::pow(facing, std::lerp(28.0f, 2.0f, rough));
+                    for (const float channel : {0.46f, 0.57f, 0.66f}) {
+                        data.push_back(static_cast<uint8_t>(255.0f * std::clamp(
+                            0.17f + sky * channel + highlight, 0.0f, 1.0f)));
+                    }
+                    data.push_back(255);
+                }
+            }
+        }
+    }
+    return cube;
 }
 
 void Renderer::Impl::initializeMaterialLayout() {
@@ -1634,6 +2178,8 @@ void Renderer::Impl::initializeMaterialLayout() {
     context.name(VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, materialLayout, "Material descriptor layout");
     uploadTexture(TextureData{1, 1, ColorSpace::Linear, {255,255,255,255}, {}, {}});
     createMaterial({}, {});
+    const auto& environment = *textures[uploadTexture(studioEnvironment(), true)];
+    for (const auto& frame : frames) updateSceneImage(frame, 4, environment.sampler, environment.view);
 }
 
 std::size_t Renderer::Impl::createMaterial(const MaterialData& material,

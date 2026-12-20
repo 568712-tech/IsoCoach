@@ -341,9 +341,9 @@ Do not attempt to add every modern rendering technique at once. Each pass adds r
 
 ### Lighting progress
 
-Textured metallic-roughness materials use a GGX specular term with the existing directional and local lights. The forward fragment shader applies a highlight shoulder before fog and SDR output. The station flashlight is a shadow-casting spotlight offset from the viewer so nearby equipment visibly occludes its beam. The renderer uses the first active shadow-enabled spotlight with an outer cone narrower than 180 degrees. Each fenced frame slot owns a 1024 × 1024 sampleable depth image. The depth pass culls against the light frustum, batches by mesh, and applies raster depth bias. The forward pass filters four depth samples and applies the result to that spotlight.
+Textured metallic-roughness materials use a GGX specular term with the existing directional and local lights. The forward fragment shader applies a highlight shoulder before fog and SDR output. The depth pass culls against the light frustum, batches by mesh, and applies raster depth bias.
 
-Use **F1 → Lighting → Render view** to inspect normals, roughness, camera depth, or shadow visibility. Use **F** to compare the flashlight on and off. `Diver --station-benchmark` reports shadow-pass GPU p95 and peak shadow draw count alongside the forward draw count and frame timings. The shadow targets occupy 8 MiB of texel storage in total with D32 depth. Image-based lighting, transparency, and other image-quality experiments remain subject to the needs of the target scene.
+Use **F1 → Dev → Debug view** to inspect normals, roughness, camera depth, or shadow visibility. The studio spotlight in `Diver --material-test` can be adjusted under **F1 → Lighting**. `Diver --station-benchmark` reports shadow-pass GPU p95 and peak shadow draw count alongside the forward draw count and frame timings. Image-based lighting, transparency, and other image-quality experiments remain subject to the needs of the target scene.
 
 ### Recorded verification
 
@@ -374,11 +374,11 @@ Avoid implementing a general scripting language, editor, or plugin framework bef
 
 ### Station demo controls
 
-Launch `Diver` to start in the original station overview. **V** switches to the deck, **E** toggles power near the deck console, and **F** toggles the flashlight. Move with **WASD** or the arrow keys and click the scene to look around. Tap **Space** to jump on the deck or during Pump Pulse. **Tab** switches between the demo and Pump Pulse and preserves your position in each.
+Launch `Diver` to start in the original station overview. **V** switches to the deck and **E** toggles power near the deck console. Move with **WASD** or the arrow keys and click the scene to look around. Tap **Space** to jump on the deck or during Pump Pulse. **Tab** switches between the demo and Pump Pulse and preserves your position in each.
 
 Press **C** or choose **Play room cinematic** in the **F1** menu for a 23-second tour. Press **Esc** or **C** to skip. Playback returns you to your previous view.
 
-On Windows, the demo reads an optional `controls.cfg` from `%APPDATA%\Diver\Pump Station\`. Set `DIVER_STATION_DATA` to use a separate directory. Use one action and SDL key name per line, such as `interact Q`. Available actions are `forward`, `back`, `left`, `right`, `rise`, `descend`, `interact`, `flashlight`, `view`, `minigame`, `restart`, `start`, `jump`, and `cinematic`. A configured key replaces that action's default keys.
+On Windows, the demo reads an optional `controls.cfg` from `%APPDATA%\Diver\Pump Station\`. Set `DIVER_STATION_DATA` to use a separate directory. Use one action and SDL key name per line, such as `interact Q`. Available actions are `forward`, `back`, `left`, `right`, `rise`, `descend`, `interact`, `view`, `minigame`, `restart`, `start`, `jump`, and `cinematic`. A configured key replaces that action's default keys.
 
 ### Pump Pulse minigame
 

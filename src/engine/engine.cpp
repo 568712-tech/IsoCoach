@@ -31,12 +31,12 @@ constexpr std::array<std::array<int, 2>, inputActionNames.size()> defaultBinding
     {SDL_SCANCODE_W, SDL_SCANCODE_UP}, {SDL_SCANCODE_S, SDL_SCANCODE_DOWN},
     {SDL_SCANCODE_A, SDL_SCANCODE_LEFT}, {SDL_SCANCODE_D, SDL_SCANCODE_RIGHT},
     {SDL_SCANCODE_SPACE}, {SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RSHIFT},
-    {SDL_SCANCODE_E}, {SDL_SCANCODE_F}, {SDL_SCANCODE_V}, {SDL_SCANCODE_TAB},
+    {SDL_SCANCODE_E}, {SDL_SCANCODE_V}, {SDL_SCANCODE_TAB},
     {SDL_SCANCODE_R}, {SDL_SCANCODE_SPACE}, {SDL_SCANCODE_SPACE}, {SDL_SCANCODE_C},
 }};
 
 constexpr std::array pressedActions{
-    &FrameInput::interactPressed, &FrameInput::flashlightPressed, &FrameInput::changeViewPressed,
+    &FrameInput::interactPressed, &FrameInput::changeViewPressed,
     &FrameInput::minigamePressed, &FrameInput::restartPressed, &FrameInput::startPressed,
     &FrameInput::jumpPressed, &FrameInput::cinematicPressed,
 };
@@ -329,7 +329,7 @@ bool Engine::render(const Scene& scene, FrameStats& stats, ImDrawData* overlay) 
                 color[channel] *= instance.tint[channel];
             }
             draws.push_back({*uploaded, *transform, color, material.shading,
-                             render_->materials[part.material.index_], object});
+                             render_->materials[part.material.index_], object, instance.castsDirectionalShadow});
         }
     }
     stats.cpuMs += elapsedMs(start);
@@ -342,6 +342,7 @@ bool Engine::render(const Scene& scene, FrameStats& stats, ImDrawData* overlay) 
     stats.visibleObjects = submitted.visibleObjects;
     stats.visibleMaterials = submitted.visibleMaterials;
     stats.textureBytes = submitted.textureBytes;
+    stats.renderTargetBytes = submitted.renderTargetBytes;
     stats.cpuMs += submitted.cpuMs;
     stats.gpuMs = submitted.gpuMs;
     stats.shadowDraws = submitted.shadowDraws;
@@ -472,6 +473,7 @@ void Engine::run(Scene& scene, const std::function<void(Scene&, const FrameInput
                 input.lookY *= controls.mouseSensitivity;
                 update(scene, input);
             }
+            audio_.setListener(scene.camera.view, input.windowFocused);
             input = {};
             mouseActions.clear();
             double updateMs = elapsedMs(frameStart);
@@ -530,6 +532,7 @@ void Engine::run(Scene& scene, const std::function<void(Scene&, const FrameInput
                 }
             }
         } else {
+            audio_.setListener(scene.camera.view, false);
             input = {};
             mouseActions.clear();
             if (SDL_WaitEventTimeout(&event, 100) && !processEvent(event)) {

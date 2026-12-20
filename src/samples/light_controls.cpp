@@ -4,13 +4,16 @@
 #include <imgui.h>
 
 #include <algorithm>
+#include <cmath>
+#include <numbers>
 #include <string>
 
 namespace diver::samples {
 namespace {
 
 constexpr const char* lightNames[]{"Port work light", "Starboard work light",
-                                   "Warning beacon", "Flashlight", "Ceiling lights"};
+                                   "Warning beacon", "Rear ceiling tubes",
+                                   "Front ceiling tubes", "Sun / moon"};
 static_assert(std::size(lightNames) == localLightCount + 1);
 constexpr ImVec4 accent{0.14f, 0.74f, 0.65f, 1.0f};
 
@@ -92,6 +95,9 @@ void styleOverlay() {
     colors[ImGuiCol_ButtonActive] = colors[ImGuiCol_FrameBgActive];
     colors[ImGuiCol_Header] = colors[ImGuiCol_FrameBgActive];
     colors[ImGuiCol_HeaderActive] = colors[ImGuiCol_FrameBgActive];
+    colors[ImGuiCol_Tab] = colors[ImGuiCol_FrameBg];
+    colors[ImGuiCol_TabHovered] = colors[ImGuiCol_FrameBgHovered];
+    colors[ImGuiCol_TabSelected] = colors[ImGuiCol_FrameBgActive];
     colors[ImGuiCol_CheckMark] = accent;
     colors[ImGuiCol_NavCursor] = accent;
 }
@@ -158,7 +164,70 @@ bool drawLightColor(std::array<float, 3>& color) {
     return changed;
 }
 
+constexpr float radians = std::numbers::pi_v<float> / 180.0f;
+constexpr ImGuiSliderFlags clampInput = ImGuiSliderFlags_AlwaysClamp;
+constexpr const char* qualities[]{"Off", "Low", "Medium", "High", "Very High"};
+
+bool slider(const char* label, float& value, float minimum, float maximum, const char* format = "%.2f") {
+    ImGui::PushID(label);
+    ImGui::TextUnformatted(label);
+    ImGui::SetNextItemWidth(-1.0f);
+    const bool changed = ImGui::SliderFloat("##value", &value, minimum, maximum, format, clampInput);
+    ImGui::PopID();
+    return changed;
 }
+
+void overrideSlider(const char* label, std::optional<float>& value, float fallback,
+                    float minimum, float maximum, const char* format = "%.2f") {
+    float current = value.value_or(fallback);
+    if (slider(label, current, minimum, maximum, format)) value = current;
+}
+
+bool combo(const char* label, int& index, const char* const* options, int count) {
+    ImGui::PushID(label);
+    ImGui::TextUnformatted(label);
+    ImGui::SetNextItemWidth(-1.0f);
+    const bool changed = ImGui::Combo("##choice", &index, options, count);
+    ImGui::PopID();
+    return changed;
+}
+
+template<class Enum, std::size_t Count>
+bool enumCombo(const char* label, Enum& value, const char* const (&names)[Count]) {
+    int index = static_cast<int>(value);
+    if (!combo(label, index, names, static_cast<int>(Count))) return false;
+    value = static_cast<Enum>(index);
+    return true;
+}
+
+void colorControl(const char* label, std::array<float, 3>& color) {
+    ImGui::PushID(label);
+    ImGui::TextUnformatted(label);
+    ImGui::SetNextItemWidth(-1.0f);
+    if (ImGui::ColorEdit3("##color", color.data(), ImGuiColorEditFlags_Float | ImGuiColorEditFlags_NoOptions |
+                                                 ImGuiColorEditFlags_HDR)) {
+        for (auto& channel : color) channel = std::clamp(channel, 0.0f, 4.0f);
+    }
+    ImGui::PopID();
+}
+
+void applyPower(auto& light, const auto& settings, float fullPower) {
+    light.color = settings.color.value_or(light.color);
+    light.castsShadow = settings.castsShadow.value_or(light.castsShadow);
+    if (settings.power != decltype(settings.power)::Automatic) {
+        light.intensity = settings.power == decltype(settings.power)::On ? fullPower : 0.0f;
+    }
+    light.intensity *= settings.intensityScale;
+}
+
+}
+
+LightControls::LightControls(const Atmosphere& atmosphere)
+    : defaults_(atmosphere), graphics_(atmosphere.graphics), fogColor_(atmosphere.color),
+      fogDensity_(atmosphere.density), aoIntensity_(atmosphere.post.ambientOcclusion),
+      contactEnabled_(graphics_.shadows.contactLength > 0.0f),
+      contactLength_(contactEnabled_ ? graphics_.shadows.contactLength : 0.45f),
+      selected_(localLightCount) {}
 
 bool LightControls::draw(const Scene& scene, float fps, bool panelOpen, bool mouseCaptured,
                          FrameControls& controls, const Engine& engine, bool offerCinematic) {
@@ -171,7 +240,7 @@ bool LightControls::draw(const Scene& scene, float fps, bool panelOpen, bool mou
     constexpr float margin = 14.0f;
     constexpr ImGuiWindowFlags fixed = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove |
         ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings;
-    const float width = std::min(360.0f, viewport.WorkSize.x - 2.0f * margin);
+    const float width = std::min(452.0f, viewport.WorkSize.x - 2.0f * margin);
     const float height = viewport.WorkSize.y - 2.0f * margin;
     if (width < 1.0f || height < 1.0f) {
         return false;
@@ -197,13 +266,11 @@ bool LightControls::draw(const Scene& scene, float fps, bool panelOpen, bool mou
         }
         if (panelOpen && ImGui::BeginTabBar("Station settings")) {
             if (ImGui::BeginTabItem("Lighting")) {
-                constexpr const char* views[]{"Shaded", "Normals", "Roughness", "Camera depth", "Shadow visibility",
-                                              "Ambient occlusion"};
-                ImGui::TextUnformatted("Render view");
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::Combo("##renderView", &renderView_, views, IM_ARRAYSIZE(views));
-                ImGui::Separator();
-                drawLighting(scene);
+                drawLighting(scene, offerCinematic);
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Graphics")) {
+                drawGraphics(scene.atmosphere.interior.enabled);
                 ImGui::EndTabItem();
             }
             if (ImGui::BeginTabItem("Controls")) {
@@ -233,14 +300,21 @@ bool LightControls::draw(const Scene& scene, float fps, bool panelOpen, bool mou
                 ImGui::TextUnformatted("Esc             Release mouse");
                 ImGui::Text("%s  Jump on deck", engine.bindingName(InputAction::Jump).c_str());
                 ImGui::Text("%s  Console power", engine.bindingName(InputAction::Interact).c_str());
-                ImGui::Text("%s  Flashlight", engine.bindingName(InputAction::Flashlight).c_str());
                 ImGui::Text("%s  Restart", engine.bindingName(InputAction::Restart).c_str());
                 if (offerCinematic) {
                     ImGui::Text("%s  Room cinematic", engine.bindingName(InputAction::Cinematic).c_str());
                 }
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("Performance")) {
+            if (ImGui::BeginTabItem("Dev")) {
+                constexpr const char* views[]{"Final lit", "Normals", "Roughness", "Camera depth",
+                    "Shadow visibility", "Ambient occlusion", "Direct only", "Indirect + AO",
+                    "Shadow cascades", "Local light overlap", "Volumetrics only"};
+                combo("Debug view", renderView_, views, IM_ARRAYSIZE(views));
+                if (renderView_ == static_cast<int>(RenderView::LightHeatmap)) {
+                    ImGui::TextWrapped("Blue 0   Green 2-3   Red 5+");
+                }
+                ImGui::Separator();
                 ImGui::TextWrapped("%s", engine.deviceName().c_str());
                 if (const auto& frame = controls.lastFrame) {
                     ImGui::Text("%d x %d drawable", frame->drawable.width, frame->drawable.height);
@@ -251,6 +325,7 @@ bool LightControls::draw(const Scene& scene, float fps, bool panelOpen, bool mou
                     ImGui::TextWrapped("%zu objects, %zu parts, %zu materials",
                                        frame->visibleObjects, frame->visibleParts, frame->visibleMaterials);
                     ImGui::Text("%.2f MiB resident textures", static_cast<double>(frame->textureBytes) / 1048576);
+                    ImGui::Text("%.2f MiB render targets", static_cast<double>(frame->renderTargetBytes) / 1048576);
                 }
                 ImGui::Separator();
                 const auto uploads = engine.uploadStats();
@@ -268,72 +343,264 @@ bool LightControls::draw(const Scene& scene, float fps, bool panelOpen, bool mou
     return playCinematic;
 }
 
-void LightControls::drawLighting(const Scene& scene) {
+void LightControls::drawLighting(const Scene& scene, bool station) {
+    const auto lightName = [station](std::size_t index) {
+        return !station && index == materialTestSpotlight ? "Studio spotlight" : lightNames[index];
+    };
+    ImGui::TextUnformatted("Light");
     ImGui::SetNextItemWidth(-1.0f);
-    ImGui::Combo("##light", &selected_, lightNames, IM_ARRAYSIZE(lightNames));
+    if (ImGui::BeginCombo("##light", lightName(selected_))) {
+        if (ImGui::Selectable(lightNames[localLightCount], selected_ == localLightCount)) selected_ = localLightCount;
+        for (int i = 0; i < static_cast<int>(localLightCount); ++i) {
+            if (!station && i != materialTestSpotlight) continue;
+            if (ImGui::Selectable(lightName(i), i == selected_)) selected_ = i;
+        }
+        ImGui::EndCombo();
+    }
+
     ImGui::PushID(selected_);
-    const auto index = static_cast<std::size_t>(selected_);
-    auto& settings = settings_[index];
+    const bool directional = selected_ == localLightCount;
+    auto& settings = directional ? static_cast<Settings&>(sun_) : lights_[selected_];
     ImGui::TextUnformatted("Power");
     ImGui::SameLine();
-    if (ImGui::RadioButton("Auto", settings.power == Power::Automatic)) {
-        settings.power = Power::Automatic;
-    }
-    ImGui::SetItemTooltip("Follow the station or flashlight controls");
+    if (ImGui::RadioButton("Auto", settings.power == Power::Automatic)) settings.power = Power::Automatic;
+    ImGui::SetItemTooltip("Follow the scene's lighting and gameplay");
     ImGui::SameLine();
-    if (ImGui::RadioButton("On", settings.power == Power::On)) {
-        settings.power = Power::On;
-    }
+    if (ImGui::RadioButton("On", settings.power == Power::On)) settings.power = Power::On;
     ImGui::SameLine();
-    if (ImGui::RadioButton("Off", settings.power == Power::Off)) {
-        settings.power = Power::Off;
-    }
+    if (ImGui::RadioButton("Off", settings.power == Power::Off)) settings.power = Power::Off;
 
-    ImGui::TextUnformatted("Intensity");
-    float intensityPercent = settings.intensityScale * 100.0f;
-    ImGui::SetNextItemWidth(-1.0f);
-    if (ImGui::SliderFloat("##intensity", &intensityPercent, 0.0f, 200.0f, "%.0f%%",
-                           ImGuiSliderFlags_AlwaysClamp)) {
-        settings.intensityScale = intensityPercent / 100.0f;
-    }
-    ImGui::SetItemTooltip("100%% uses the default intensity. Auto still follows station power and pulsing.");
-
+    float percent = settings.intensityScale * 100.0f;
+    if (slider("Intensity", percent, 0.0f, 300.0f, "%.0f%%")) settings.intensityScale = percent / 100.0f;
     ImGui::TextUnformatted("Color");
-    auto color = settings.color.value_or(index == localLightCount ? scene.light.color
-                                                                  : scene.localLights[index].color);
-    if (drawLightColor(color)) {
-        settings.color = color;
-    }
+    auto color = settings.color.value_or(directional ? scene.light.color : scene.localLights[selected_].color);
+    if (drawLightColor(color)) settings.color = color;
 
-    ImGui::Separator();
+    if (directional) {
+        bool shadow = settings.castsShadow.value_or(scene.light.castsShadow);
+        if (ImGui::Checkbox("Cast directional shadows", &shadow)) settings.castsShadow = shadow;
+        const auto& light = scene.light;
+        overrideSlider("Angular diameter", sun_.diameter, light.angularDiameter, 0.01f, 20.0f, "%.2f deg");
+        overrideSlider("Specular multiplier", sun_.specular, light.specular, 0.0f, 3.0f);
+        overrideSlider("Volumetric multiplier", sun_.scattering, light.scattering, 0.0f, 6.0f);
+        overrideSlider("Ambient intensity", sun_.ambient, light.ambient, 0.0f, 1.0f);
+    } else {
+        const auto& light = scene.localLights[selected_];
+        auto& local = lights_[selected_];
+        constexpr const char* types[]{"Scene default", "Point", "Spot", "Tube / capsule"};
+        enumCombo("Light type", local.type, types);
+        const bool authored = local.type == LocalLightType::Authored;
+        const bool spot = local.type == LocalLightType::Spot || (authored && light.outerConeCos > -1.0f);
+        const float tubeLength = 2.0f * std::hypot(light.halfExtent[0], light.halfExtent[1], light.halfExtent[2]);
+        overrideSlider("Range", local.range, light.range, 0.1f, 50.0f, "%.1f m");
+        if (spot) {
+            float outer = local.outer.value_or(light.outerConeCos > -1.0f ? std::acos(light.outerConeCos) / radians : 36.0f);
+            float inner = local.inner.value_or(light.outerConeCos > -1.0f ? std::acos(light.innerConeCos) / radians : 20.0f);
+            if (slider("Inner cone half-angle", inner, 0.0f, outer - 0.5f, "%.1f deg")) local.inner = inner;
+            if (slider("Outer cone half-angle", outer, std::max(1.5f, inner + 0.5f), 85.0f, "%.1f deg")) local.outer = outer;
+            bool shadow = settings.castsShadow.value_or(light.castsShadow);
+            if (ImGui::Checkbox("Cast local shadows", &shadow)) settings.castsShadow = shadow;
+            if (shadow) {
+                overrideSlider("Shadow emitter radius", local.shadowRadius, light.shadowRadius,
+                               0.0f, 0.40f, "%.3f m");
+                ImGui::SetItemTooltip("Controls how much a soft shadow widens with distance from its caster.");
+            }
+        }
+        if (local.type == LocalLightType::Tube || (authored && tubeLength > 0.0f)) {
+            overrideSlider("Tube length", local.tubeLength, tubeLength > 0.0f ? tubeLength : 1.5f,
+                           0.05f, 5.0f, "%.2f m");
+        }
+        overrideSlider("Volumetric scattering", local.scattering, light.scattering, 0.0f, 6.0f);
+    }
     if (ImGui::Button("Reset this light")) {
-        settings = {};
+        if (directional) sun_ = {};
+        else lights_[selected_] = {};
     }
     ImGui::PopID();
 }
 
-void LightControls::apply(Scene& scene, const std::array<float, localLightCount>& fullPower,
-                          float overheadFullPower, float overheadOutput) const {
-    scene.atmosphere.view = static_cast<RenderView>(renderView_);
-    for (std::size_t index = 0; index < localLightCount; ++index) {
-        auto& light = scene.localLights[index];
-        const auto& settings = settings_[index];
-        light.color = settings.color.value_or(light.color);
-        if (settings.power != Power::Automatic) {
-            light.intensity = settings.power == Power::On ? fullPower[index] : 0.0f;
+void LightControls::selectPreset(int preset) {
+    if (preset == 0) return;
+    struct Preset {
+        ShadowFilter filter;
+        int resolution, cascades, localLimit;
+        OcclusionMethod occlusion;
+        RenderQuality quality, volume;
+        bool contact;
+    };
+    constexpr Preset presets[]{
+        {ShadowFilter::Off, 512, 1, 0, OcclusionMethod::Off, RenderQuality::Off, RenderQuality::Off, false},
+        {ShadowFilter::Hard, 512, 1, 2, OcclusionMethod::Ssao, RenderQuality::Low, RenderQuality::Off, false},
+        {ShadowFilter::SoftLocal, 1024, 2, 2, OcclusionMethod::Ssao, RenderQuality::Medium, RenderQuality::Low, false},
+        {ShadowFilter::Pcss, 2048, 3, 4, OcclusionMethod::Gtao, RenderQuality::High, RenderQuality::High, true},
+        {ShadowFilter::Pcss, 4096, 4, 8, OcclusionMethod::Gtao, RenderQuality::VeryHigh, RenderQuality::VeryHigh, true},
+    };
+    const auto& choice = presets[preset - 1];
+    constexpr Multisampling sampling[]{Multisampling::Off, Multisampling::X2, Multisampling::X4,
+                                      Multisampling::X4, Multisampling::X4PerSample};
+    graphics_.multisampling = sampling[preset - 1];
+    auto& shadow = graphics_.shadows;
+    shadow.filter = choice.filter;
+    shadow.resolution = choice.resolution;
+    shadow.cascades = choice.cascades;
+    shadow.localLimit = choice.localLimit;
+    graphics_.ambient.occlusion = choice.occlusion;
+    graphics_.ambient.quality = choice.quality;
+    graphics_.fog.quality = choice.volume;
+    contactEnabled_ = choice.contact;
+    bloom_ = preset <= 2 ? std::optional<float>{0.0f} : std::nullopt;
+}
+
+void LightControls::drawGraphics(bool hasInterior) {
+    constexpr const char* presets[]{"Custom", "Off", "Low", "Medium", "High", "Very High"};
+    if (combo("Quality preset", preset_, presets, IM_ARRAYSIZE(presets))) selectPreset(preset_);
+    if (ImGui::Button("Restore scene defaults")) {
+        graphics_ = defaults_.graphics;
+        fogColor_ = defaults_.color;
+        fogDensity_ = defaults_.density;
+        aoIntensity_ = defaults_.post.ambientOcclusion;
+        bloom_.reset();
+        contactEnabled_ = graphics_.shadows.contactLength > 0.0f;
+        contactLength_ = contactEnabled_ ? graphics_.shadows.contactLength : 0.45f;
+        preset_ = 0;
+    }
+    constexpr const char* sampling[]{"Off", "2x MSAA", "4x MSAA", "4x MSAA + sample shading"};
+    if (enumCombo("Anti-aliasing", graphics_.multisampling, sampling)) preset_ = 0;
+
+    if (ImGui::CollapsingHeader("Shadows & contact")) {
+        auto& shadow = graphics_.shadows;
+        constexpr const char* filters[]{"Off", "Hard", "PCF", "PCSS", "Soft local shadows"};
+        if (enumCombo("Shadow filter", shadow.filter, filters)) preset_ = 0;
+        ImGui::SetItemTooltip("Soft local shadows use distance-dependent blur for fixtures, with PCF for the sun.");
+        ImGui::BeginDisabled(shadow.filter == ShadowFilter::Off);
+        constexpr const char* resolutions[]{"512", "1024", "2048", "4096"};
+        const int sizes[]{512, 1024, 2048, 4096};
+        int size = static_cast<int>(std::lower_bound(std::begin(sizes), std::end(sizes) - 1,
+                                                     shadow.resolution) - std::begin(sizes));
+        if (combo("Map resolution", size, resolutions, IM_ARRAYSIZE(resolutions))) {
+            shadow.resolution = sizes[size];
+            preset_ = 0;
         }
-        light.intensity *= settings.intensityScale;
+        ImGui::SetItemTooltip("Directional maps use this size. Local maps are capped at 2048.");
+        constexpr const char* cascades[]{"1", "2", "3", "4"};
+        int count = shadow.cascades - 1;
+        if (combo("Directional cascades", count, cascades, IM_ARRAYSIZE(cascades))) {
+            shadow.cascades = count + 1;
+            preset_ = 0;
+        }
+        slider("Shadow distance", shadow.distance, 2.0f, 120.0f, "%.0f m");
+        slider("Cascade split lambda", shadow.splitLambda, 0.0f, 1.0f);
+        slider("Depth bias", shadow.depthBias, 0.0f, 0.002f, "%.5f");
+        slider("Normal bias", shadow.normalBias, 0.0f, 0.08f, "%.3f m");
+        constexpr const char* limits[]{"Off", "2", "4", "8"};
+        constexpr int values[]{0, 2, 4, 8};
+        int limit = shadow.localLimit == 8 ? 3 : shadow.localLimit == 4 ? 2 : shadow.localLimit == 0 ? 0 : 1;
+        if (combo("Shadow-casting local lights", limit, limits, IM_ARRAYSIZE(limits))) {
+            shadow.localLimit = values[limit];
+            preset_ = 0;
+        }
+        ImGui::SetItemTooltip("Eligible spotlights and aimed scene tubes use these slots.");
+        ImGui::EndDisabled();
+        if (ImGui::Checkbox("Screen-space contact shadows", &contactEnabled_)) preset_ = 0;
+        if (contactEnabled_) slider("Contact ray length", contactLength_, 0.05f, 1.5f, "%.2f m");
     }
 
-    auto& light = scene.light;
-    const auto& settings = settings_.back();
-    light.color = settings.color.value_or(light.color);
-    if (settings.power == Power::Automatic) {
-        light.intensity *= overheadOutput;
-    } else {
-        light.intensity = settings.power == Power::On ? overheadFullPower : 0.0f;
+    if (ImGui::CollapsingHeader("Environment & ambient occlusion")) {
+        auto& ambient = graphics_.ambient;
+        slider("Environment cubemap intensity", ambient.environment, 0.0f, 4.0f);
+        colorControl("Sky hemisphere", ambient.sky);
+        colorControl("Ground hemisphere", ambient.ground);
+        if (hasInterior) {
+            slider("Reflection / irradiance probe intensity", ambient.probeIntensity, 0.0f, 3.0f);
+            slider("Probe blend distance", ambient.probeBlend, 0.01f, 5.0f, "%.2f m");
+        }
+        constexpr const char* methods[]{"Off", "SSAO", "GTAO"};
+        if (enumCombo("Occlusion method", ambient.occlusion, methods)) preset_ = 0;
+        ImGui::BeginDisabled(ambient.occlusion == OcclusionMethod::Off);
+        if (enumCombo("Occlusion quality", ambient.quality, qualities)) preset_ = 0;
+        slider("Occlusion radius", ambient.radius, 0.05f, 3.0f, "%.2f m");
+        slider("Occlusion intensity", aoIntensity_, 0.0f, 1.0f);
+        slider("Direct light influence", ambient.directInfluence, 0.0f, 1.0f);
+        ImGui::EndDisabled();
     }
-    light.intensity *= settings.intensityScale;
+
+    if (ImGui::CollapsingHeader("Volumetrics & height fog")) {
+        if (enumCombo("Volumetric quality", graphics_.fog.quality, qualities)) preset_ = 0;
+        ImGui::SetItemTooltip("Off uses analytic height fog. Low through Very High use 8, 12, 20, or 32 steps.");
+        slider("Fog density", fogDensity_, 0.0f, 0.24f, "%.3f");
+        slider("Height falloff", graphics_.fog.heightFalloff, 0.0f, 2.0f, "%.2f / m");
+        colorControl("Fog color", fogColor_);
+        colorControl("Sun scattering tint", graphics_.fog.sunTint);
+        slider("Anisotropy (g)", graphics_.fog.anisotropy, -0.85f, 0.85f);
+    }
+
+    if (ImGui::CollapsingHeader("Exposure & emissives")) {
+        auto& exposure = graphics_.exposure;
+        constexpr const char* mappers[]{"Scene default", "Linear", "Filmic", "Reinhard"};
+        enumCombo("Tone mapping", exposure.toneMapping, mappers);
+        constexpr const char* modes[]{"Manual EV100", "Auto exposure"};
+        int mode = exposure.automatic ? 1 : 0;
+        if (combo("Exposure mode", mode, modes, IM_ARRAYSIZE(modes))) exposure.automatic = mode != 0;
+        if (exposure.automatic) {
+            slider("Minimum EV", exposure.minimumEV, -8.0f, exposure.maximumEV, "%.2f EV");
+            slider("Maximum EV", exposure.maximumEV, exposure.minimumEV, 8.0f, "%.2f EV");
+            slider("Adaptation speed", exposure.speed, 0.1f, 8.0f, "%.2f / s");
+        } else {
+            slider("Manual EV100", exposure.manualEV100, -6.0f, 6.0f, "%+.2f EV");
+            ImGui::SetItemTooltip("Relative to the scene exposure. Raising this by one stop halves exposure.");
+        }
+        slider("Exposure compensation", exposure.compensation, -4.0f, 4.0f, "%+.2f EV");
+        slider("Emissive multiplier", exposure.emissive, 0.0f, 5.0f);
+        overrideSlider("Bloom intensity", bloom_, defaults_.post.bloom, 0.0f, 1.0f);
+    }
+}
+
+void LightControls::applyGraphics(Scene& scene, bool cinematic) const {
+    auto& atmosphere = scene.atmosphere;
+    atmosphere.graphics = graphics_;
+    atmosphere.graphics.shadows.contactLength = contactEnabled_ ? contactLength_ : 0.0f;
+    atmosphere.color = fogColor_;
+    atmosphere.density = fogDensity_;
+    atmosphere.post.ambientOcclusion = aoIntensity_;
+    atmosphere.post.bloom = bloom_.value_or(atmosphere.post.bloom);
+    atmosphere.view = cinematic ? RenderView::Shaded : static_cast<RenderView>(renderView_);
+}
+
+void LightControls::applyLighting(Scene& scene, const std::array<float, localLightCount>& fullPower,
+                                  float sunFullPower) const {
+    for (std::size_t index = 0; index < lights_.size(); ++index) {
+        auto& light = scene.localLights[index];
+        const auto& settings = lights_[index];
+        const bool authoredCone = light.outerConeCos > -1.0f;
+        applyPower(light, settings, fullPower[index]);
+        light.type = settings.type;
+        light.range = settings.range.value_or(light.range);
+        light.scattering = settings.scattering.value_or(light.scattering);
+        light.shadowRadius = settings.shadowRadius.value_or(light.shadowRadius);
+        if (light.type == LocalLightType::Spot && !authoredCone) {
+            light.direction = {0.0f, -1.0f, 0.0f};
+            light.innerConeCos = std::cos(20.0f * radians);
+            light.outerConeCos = std::cos(36.0f * radians);
+        }
+        if (settings.inner) light.innerConeCos = std::cos(*settings.inner * radians);
+        if (settings.outer) light.outerConeCos = std::cos(*settings.outer * radians);
+        if (settings.tubeLength || light.type == LocalLightType::Tube) {
+            const float length = std::hypot(light.halfExtent[0], light.halfExtent[1], light.halfExtent[2]);
+            const float extent = settings.tubeLength.value_or(length > 0.0f ? 2.0f * length : 1.5f) * 0.5f;
+            if (length > 0.0f) {
+                for (auto& component : light.halfExtent) component *= extent / length;
+            } else {
+                light.halfExtent = {extent, 0.0f, 0.0f};
+            }
+        }
+    }
+
+    auto& sun = scene.light;
+    applyPower(sun, sun_, sunFullPower);
+    sun.angularDiameter = sun_.diameter.value_or(sun.angularDiameter);
+    sun.specular = sun_.specular.value_or(sun.specular);
+    sun.scattering = sun_.scattering.value_or(sun.scattering);
+    sun.ambient = sun_.ambient.value_or(sun.ambient);
 }
 
 }

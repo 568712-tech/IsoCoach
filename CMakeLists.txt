@@ -169,7 +169,7 @@ add_library(DiverEngine STATIC
     src/engine/engine.cpp
     src/engine/engine.hpp
     src/engine/math/mat4.hpp
-    src/engine/platform/tone_player.cpp
+    src/engine/audio/audio_mixer.cpp
     src/engine/platform/window.cpp
     src/engine/platform/window.hpp
     src/engine/render/renderer.hpp
@@ -242,7 +242,9 @@ add_executable(Diver
     src/samples/cube_demo.cpp
     src/samples/light_controls.cpp
     src/samples/pump_station.cpp
+    src/samples/station_audio.cpp
     src/samples/station_challenge.cpp
+    src/samples/tunnel_rush.cpp
 )
 
 target_link_libraries(Diver

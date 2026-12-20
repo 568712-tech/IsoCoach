@@ -17,10 +17,11 @@ static_assert(sizeof(DrawConstants) == 128);
 
 class ScenePipeline {
 public:
-    // VK_FORMAT_UNDEFINED selects the depth-only shadow pass.
+    // VK_FORMAT_UNDEFINED selects a depth-only pass.
     ScenePipeline(const Context& context, VkFormat colorFormat, VkFormat depthFormat,
                   VkDescriptorSetLayout sceneLayout, VkDescriptorSetLayout materialLayout,
-                  VkSampleCountFlagBits sampleCount = VK_SAMPLE_COUNT_1_BIT);
+                  VkSampleCountFlagBits sampleCount = VK_SAMPLE_COUNT_1_BIT, bool cameraDepth = false,
+                  bool shadePerSample = false);
     ~ScenePipeline();
 
     ScenePipeline(const ScenePipeline&) = delete;
@@ -35,12 +36,13 @@ private:
     VkPipelineLayout layout_{};
 };
 
-enum class ScreenPass { Bloom, Composite };
+enum class ScreenPass { Bloom, Composite, Volume, Exposure };
 
 class ScreenPipeline {
 public:
     ScreenPipeline(const Context& context, ScreenPass pass, VkFormat format,
-                   VkDescriptorSetLayout descriptors, uint32_t constantBytes);
+                   VkDescriptorSetLayout descriptors, uint32_t constantBytes,
+                   VkDescriptorSetLayout sceneLayout = VK_NULL_HANDLE);
     ~ScreenPipeline();
 
     ScreenPipeline(const ScreenPipeline&) = delete;
