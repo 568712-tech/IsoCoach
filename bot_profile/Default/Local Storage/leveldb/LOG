@@ -1,3 +1,5 @@
-2026/12/19-17:04:26.599 1f40 Reusing MANIFEST C:\Users\sasha\Documents\Diver\bot_profile\Default\Local Storage\leveldb/MANIFEST-000001
-2026/12/19-17:04:26.599 1f40 Recovering log #4
-2026/12/19-17:04:26.601 1f40 Reusing old log C:\Users\sasha\Documents\Diver\bot_profile\Default\Local Storage\leveldb/000004.log 
+2026/12/19-19:46:12.250 b04 Reusing MANIFEST C:\Users\sasha\Documents\Diver\bot_profile\Default\Local Storage\leveldb/MANIFEST-000001
+2026/12/19-19:46:12.251 b04 Recovering log #4
+2026/12/19-19:46:12.252 b04 Reusing old log C:\Users\sasha\Documents\Diver\bot_profile\Default\Local Storage\leveldb/000004.log 
+2026/12/19-19:46:39.729 b04 Level-0 table #8: started
+2026/12/19-19:46:39.732 b04 Level-0 table #8: 30529 bytes OK
